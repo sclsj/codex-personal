@@ -66,6 +66,7 @@ pub(super) struct ThreadEventStore {
     pub(super) buffer: VecDeque<ThreadBufferedEvent>,
     pub(super) pending_interactive_replay: PendingInteractiveReplayState,
     pub(super) active_turn_id: Option<String>,
+    pub(super) usage_limit_waiting: bool,
     // Retain the active item even if its start falls out of the bounded replay buffer.
     pub(super) active_reasoning_item: Option<codex_app_server_protocol::ItemStartedNotification>,
     // Lifecycle identity must survive bounded replay-buffer eviction.
@@ -113,6 +114,7 @@ impl ThreadEventStore {
             buffer: VecDeque::new(),
             pending_interactive_replay: PendingInteractiveReplayState::default(),
             active_turn_id: None,
+            usage_limit_waiting: false,
             active_reasoning_item: None,
             latest_turn_id: None,
             pending_interrupt_turn_id: None,
@@ -158,16 +160,23 @@ impl ThreadEventStore {
         }
         self.recap_progress
             .merge(recap::RecapProgress::from_turns(&turns));
-        self.active_turn_id = turns
+        let active_turn_id = turns
             .iter()
             .rev()
             .find(|turn| matches!(turn.status, TurnStatus::InProgress))
             .map(|turn| turn.id.clone());
+        if self.active_turn_id != active_turn_id {
+            self.usage_limit_waiting = false;
+        }
+        self.active_turn_id = active_turn_id;
         self.latest_turn_id = turns.last().map(|turn| turn.id.clone());
         self.turns = turns;
     }
 
     pub(super) fn set_active_turn_id(&mut self, turn_id: String) {
+        if self.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+            self.usage_limit_waiting = false;
+        }
         self.latest_turn_id = Some(turn_id.clone());
         self.active_turn_id = Some(turn_id);
     }
@@ -222,9 +231,20 @@ impl ThreadEventStore {
                 }
                 if self.active_turn_id.as_deref() == Some(turn.turn.id.as_str()) {
                     self.active_turn_id = None;
+                    self.usage_limit_waiting = false;
                 }
                 if self.pending_interrupt_turn_id.as_deref() == Some(turn.turn.id.as_str()) {
                     self.pending_interrupt_turn_id = None;
+                }
+            }
+            ServerNotification::Warning(warning) if self.active_turn_id.is_some() => {
+                if warning
+                    .message
+                    .ends_with(codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT)
+                {
+                    self.usage_limit_waiting = true;
+                } else if warning.message == codex_protocol::protocol::USAGE_LIMIT_RETRY_NOTICE {
+                    self.usage_limit_waiting = false;
                 }
             }
             ServerNotification::Error(n)
@@ -237,6 +257,7 @@ impl ThreadEventStore {
             }
             ServerNotification::ThreadClosed(_) => {
                 self.active_turn_id = None;
+                self.usage_limit_waiting = false;
                 self.active_reasoning_item = None;
                 self.pending_interrupt_turn_id = None;
             }

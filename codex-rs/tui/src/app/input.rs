@@ -614,6 +614,10 @@ impl App {
             return;
         }
 
+        if self.retry_waiting_subagents_on_key(key_event).await {
+            return;
+        }
+
         if matches!(key_event.code, KeyCode::Esc)
             && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
         {

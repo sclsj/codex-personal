@@ -39,7 +39,13 @@ async fn refreshed_backend_permission_detects_external_resets() {
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    for allowed in [false, true] {
+    for (limit_id, allowed, recovered) in [
+        ("codex", false, false),
+        ("codex", true, true),
+        ("premium", false, false),
+        ("premium", true, true),
+        ("other_model", true, false),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/codex/usage"))
@@ -57,8 +63,50 @@ async fn refreshed_backend_permission_detects_external_resets() {
         session.services.auth_manager =
             AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
         Arc::make_mut(&mut turn.config).chatgpt_base_url = server.uri();
-        assert_eq!(capacity_returned(&session, &turn, "codex").await, allowed);
+        assert_eq!(
+            capacity_returned(&session, &turn, limit_id).await,
+            recovered
+        );
     }
+}
+
+#[test]
+fn premium_fallback_requires_permission_and_defers_to_an_advertised_bucket() {
+    let ordinary: RateLimitSnapshot = serde_json::from_value(json!({
+        "limit_id": "codex", "primary": {"used_percent": 0.0},
+        "secondary": {"used_percent": 0.0}, "spend_control_reached": false
+    }))
+    .unwrap();
+    let mut snapshots = vec![ordinary.clone()];
+    assert_eq!(
+        recovery_snapshot(&snapshots, "premium", Some(true)),
+        Some(&ordinary)
+    );
+    assert_eq!(recovery_snapshot(&snapshots, "premium", Some(false)), None);
+    assert_eq!(recovery_snapshot(&snapshots, "premium", None), None);
+    assert_eq!(
+        recovery_snapshot(&snapshots, "other_model", Some(true)),
+        None
+    );
+    snapshots[0].spend_control_reached = Some(true);
+    assert_eq!(recovery_snapshot(&snapshots, "premium", Some(true)), None);
+
+    snapshots[0] = ordinary;
+    snapshots.push(
+        serde_json::from_value(json!({
+            "limit_id": "premium", "primary": {"used_percent": 100.0}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(recovery_snapshot(&snapshots, "premium", Some(true)), None);
+    snapshots[1].primary = None;
+    assert_eq!(recovery_snapshot(&snapshots, "premium", Some(true)), None);
+    snapshots[1].primary = Some(serde_json::from_value(json!({"used_percent": 10.0})).unwrap());
+    assert_eq!(
+        recovery_snapshot(&snapshots, "premium", Some(true)),
+        Some(&snapshots[1])
+    );
+    assert_eq!(recovery_snapshot(&[], "premium", Some(true)), None);
 }
 
 #[tokio::test]

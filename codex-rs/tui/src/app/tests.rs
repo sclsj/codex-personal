@@ -65,6 +65,8 @@ mod permission_selection_tests;
 mod projectless_tests;
 #[path = "tests/unavailable_commands_tests.rs"]
 mod unavailable_commands;
+#[path = "tests/usage_limit_retry_tests.rs"]
+mod usage_limit_retry_tests;
 
 #[path = "tests/history_hydration_tests.rs"]
 mod history_hydration_tests;

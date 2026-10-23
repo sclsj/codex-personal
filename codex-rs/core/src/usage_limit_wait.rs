@@ -2,9 +2,11 @@
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::thread_manager::ThreadManager;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_features::Feature;
+use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::EventMsg;
@@ -47,6 +49,47 @@ pub(crate) fn retry_now(sess: &Session, turn_id: &str) -> bool {
     false
 }
 
+impl ThreadManager {
+    /// Retry existing quota waits in the named turn's loaded agent subtree.
+    /// Idle, unloaded, and unrelated agents receive no input and are not started.
+    pub async fn retry_usage_limit_tree(
+        &self,
+        thread_id: ThreadId,
+        turn_id: &str,
+    ) -> Result<bool, CodexErr> {
+        let root = self.get_thread(thread_id).await?;
+        let mut threads = Vec::new();
+        for id in self.list_agent_subtree_thread_ids(thread_id).await? {
+            if let Ok(thread) = self.get_thread(id).await {
+                threads.push(thread);
+            }
+        }
+
+        // Resolve membership before taking this lock, then notify without awaiting.
+        // A stale request must never wake the children of a newer parent turn.
+        let active = root.session.active_turn.lock().await;
+        let Some(task) = active.as_ref().and_then(|active| active.task.as_ref()) else {
+            return Ok(false);
+        };
+        if task.turn_context.sub_id != turn_id || task.cancellation_token.is_cancelled() {
+            return Ok(false);
+        }
+
+        let mut retried = false;
+        for thread in threads {
+            if let Some(wait) = thread
+                .session
+                .services
+                .thread_extension_data
+                .get::<UsageLimitWait>()
+            {
+                retried |= retry_now(&thread.session, &wait.turn_id);
+            }
+        }
+        Ok(retried)
+    }
+}
+
 /// Sparse, unknown, exhausted, or unrelated quota buckets cannot prove recovery.
 fn has_capacity(
     snapshot: &RateLimitSnapshot,
@@ -65,6 +108,29 @@ fn has_capacity(
                     .flatten()
                     .all(|window| window.used_percent.is_finite() && window.used_percent < 100.0)
         }
+}
+
+fn recovery_snapshot<'a>(
+    snapshots: &'a [RateLimitSnapshot],
+    limit_id: &str,
+    ordinary_allowed: Option<bool>,
+) -> Option<&'a RateLimitSnapshot> {
+    if let Some(snapshot) = snapshots
+        .iter()
+        .find(|snapshot| snapshot.limit_id.as_deref().unwrap_or("codex") == limit_id)
+    {
+        return has_capacity(snapshot, limit_id, ordinary_allowed).then_some(snapshot);
+    }
+
+    // Some usage errors name "premium" without exposing an independent premium
+    // bucket in /usage. Explicit ordinary permission warrants a paced request
+    // retry in that case; an advertised premium bucket still decides for itself.
+    if limit_id == "premium" {
+        return snapshots
+            .iter()
+            .find(|snapshot| has_capacity(snapshot, "codex", ordinary_allowed));
+    }
+    None
 }
 
 async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -> bool {
@@ -86,11 +152,13 @@ async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -
     );
     match client.get_rate_limits_with_reset_credits().await {
         Ok(response) => {
-            for snapshot in response.rate_limits {
-                if has_capacity(&snapshot, limit_id, response.ordinary_usage_allowed) {
-                    sess.update_rate_limits(turn, snapshot).await;
-                    return true;
-                }
+            if let Some(snapshot) = recovery_snapshot(
+                &response.rate_limits,
+                limit_id,
+                response.ordinary_usage_allowed,
+            ) {
+                sess.update_rate_limits(turn, snapshot.clone()).await;
+                return true;
             }
             false
         }

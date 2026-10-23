@@ -1,5 +1,19 @@
 # Personal Codex CLI
 
+## Quota recovery source patch — 2026-10-23
+
+The pre-patch custom source and existing fixtures are saved in Git commit `583aa3b` on `auto-resume-usage-limit-0.163`. This checkout was already a Git worktree; its local changes had previously been uncommitted. The baseline also preserves the existing pending `.snap.new` files without accepting those snapshots.
+
+The new source permits a paced retry when a usage error names `premium`, the refreshed usage response has no `premium` bucket, and the ordinary `codex` bucket explicitly allows usage. If the backend advertises a separate premium bucket, that bucket remains authoritative. Missing permission, spend blocks, unrelated buckets, and failed usage reads do not trigger this fallback. The original reset timer and 30-second polling interval remain in place.
+
+`turn/retryUsageLimit` now retries existing quota waits throughout the selected thread's loaded spawn subtree, including nested subagents. It validates the main turn ID before waking anything, leaves idle and unloaded agents alone, and creates no user messages. The `retried` response is true if any wait was notified. The request and response JSON shapes are unchanged.
+
+With an empty composer, `c` in the main window also works when the supervisor is still running and only a known subagent is waiting for quota. The TUI retains that observed wait state independently of its bounded event buffer and clears it on retry or turn completion. Draft text, popups, and view-only restrictions retain priority. The existing warning strings are unchanged so older clients and shared servers still recognize the retry notice.
+
+Regression coverage was added for the missing premium bucket, explicit exhausted premium buckets, unknown permissions, subtree retry with a grandchild and an unrelated waiting root, stale/completed main turns, preserved request input, and the main-window shortcut when only a child is blocked.
+
+At Jin's request, this patch has not been compiled, tested with Cargo, packaged, or installed. Validation is limited to Rust parser/format checks and Git whitespace checks. Run the focused core integration/unit tests and TUI retry tests when compilation is authorized and sufficient disk space is available, then build the matching CLI and managed server package before activating the change. The school profile's separate disabled `auto_resume_usage_limits` setting has not been changed.
+
 Base: official `rust-v0.163.0` (commit `8308618`), with local changes on
 `auto-resume-usage-limit-0.163`. The earlier 0.159.2 checkout is unchanged.
 

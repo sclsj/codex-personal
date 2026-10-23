@@ -83,14 +83,7 @@ impl ChatWidget {
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
         // Keep typed drafts and modal shortcuts intact; this control never submits text.
-        if self.usage_limit_waiting
-            && !self.blocks_direct_input
-            && !self.external_writer_view
-            && self.bottom_pane.no_modal_or_popup_active()
-            && self.bottom_pane.composer_is_empty()
-            && self.composer_text_with_pending().is_empty()
-            && crate::key_hint::plain(KeyCode::Char('c')).is_press(key_event)
-        {
+        if self.usage_limit_waiting && self.usage_limit_retry_key_available(key_event) {
             self.submit_op(AppCommand::RetryUsageLimit);
             return KeyEventAction::None;
         }
@@ -400,6 +393,15 @@ impl ChatWidget {
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.bottom_pane.no_modal_or_popup_active()
+    }
+
+    pub(crate) fn usage_limit_retry_key_available(&self, key_event: KeyEvent) -> bool {
+        !self.blocks_direct_input
+            && !self.external_writer_view
+            && self.bottom_pane.no_modal_or_popup_active()
+            && self.bottom_pane.composer_is_empty()
+            && self.composer_text_with_pending().is_empty()
+            && crate::key_hint::plain(KeyCode::Char('c')).is_press(key_event)
     }
 
     pub(crate) fn can_launch_external_editor(&self) -> bool {
