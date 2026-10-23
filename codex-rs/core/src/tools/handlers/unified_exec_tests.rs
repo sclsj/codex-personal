@@ -25,6 +25,18 @@ use tokio::sync::Mutex;
 
 const TEST_TRUNCATION_POLICY: TruncationPolicy = TruncationPolicy::Tokens(10_000);
 
+#[test]
+fn initial_exec_yield_time_argument_preserves_default_and_accepts_thirty_minutes()
+-> anyhow::Result<()> {
+    let default_args: ExecCommandArgs = parse_arguments(r#"{"cmd":"true"}"#)?;
+    assert_eq!(default_args.yield_time_ms, 10_000);
+    let long_args: ExecCommandArgs = parse_arguments(r#"{"cmd":"true","yield_time_ms":1800000}"#)?;
+    assert_eq!(long_args.yield_time_ms, 1_800_000);
+    // This change extends finite waits only; it does not add an exec sentinel.
+    assert!(parse_arguments::<ExecCommandArgs>(r#"{"cmd":"true","yield_time_ms":-1}"#).is_err());
+    Ok(())
+}
+
 async fn invocation_for_payload(
     tool_name: &str,
     call_id: &str,

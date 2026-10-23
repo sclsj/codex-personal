@@ -98,6 +98,7 @@ impl Serialize for RealtimeSpeechText {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) enum AppCommand {
     Interrupt,
+    RetryUsageLimit,
     CleanBackgroundTerminals,
     RealtimeConversationStart {
         thread_id: ThreadId,

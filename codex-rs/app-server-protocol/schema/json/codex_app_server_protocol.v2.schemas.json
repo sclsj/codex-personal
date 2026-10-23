@@ -3369,6 +3369,30 @@
             },
             "method": {
               "enum": [
+                "turn/retryUsageLimit"
+              ],
+              "title": "Turn/retryUsageLimitRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/TurnRetryUsageLimitParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/retryUsageLimitRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
                 "review/start"
               ],
               "title": "Review/startRequestMethod",
@@ -23821,6 +23845,36 @@
         "turnId"
       ],
       "title": "TurnPlanUpdatedNotification",
+      "type": "object"
+    },
+    "TurnRetryUsageLimitParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId",
+        "turnId"
+      ],
+      "title": "TurnRetryUsageLimitParams",
+      "type": "object"
+    },
+    "TurnRetryUsageLimitResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "retried": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "retried"
+      ],
+      "title": "TurnRetryUsageLimitResponse",
       "type": "object"
     },
     "TurnStartParams": {

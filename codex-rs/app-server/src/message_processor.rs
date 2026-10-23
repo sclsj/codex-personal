@@ -1668,6 +1668,11 @@ impl MessageProcessor {
                     .turn_interrupt(&request_id, params)
                     .await
             }
+            ClientRequest::TurnRetryUsageLimit { params, .. } => {
+                self.turn_processor
+                    .retry_usage_limit(&request_id, params)
+                    .await
+            }
             ClientRequest::ThreadRealtimeStart { params, .. } => {
                 self.turn_processor
                     .thread_realtime_start(&request_id, params)

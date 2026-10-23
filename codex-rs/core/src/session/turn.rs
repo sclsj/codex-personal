@@ -1799,7 +1799,10 @@ async fn run_sampling_request(
                     if let Some(rate_limits) = rate_limits {
                         sess.update_rate_limits(&turn_context, *rate_limits).await;
                     }
-                    return Err(err);
+                    if !crate::usage_limit_wait::should_wait(&err, &turn_context) {
+                        return Err(err);
+                    }
+                    err
                 }
                 _ => err,
             },

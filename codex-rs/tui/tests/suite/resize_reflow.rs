@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,6 +14,124 @@ use core_test_support::skip_if_no_network;
 use tempfile::tempdir;
 use wiremock::MockServer;
 use wiremock::matchers::body_string_contains;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires tmux and a locally built codex binary; uses only a local mock model"]
+async fn tmux_visible_reflow_preserves_shell_scrollback_and_draft() -> Result<()> {
+    if cfg!(windows) || Command::new("tmux").arg("-V").output().is_err() {
+        return Ok(());
+    }
+    let repo_root = codex_utils_cargo_bin::repo_root()?;
+    let codex = codex_binary(&repo_root)?;
+    let codex_home = tempdir()?;
+    let server = MockServer::start().await;
+    let _response_mock = mount_resize_response(&server).await;
+    write_config(codex_home.path(), &repo_root, &server.uri())?;
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(codex_home.path().join("config.toml"))?;
+    writeln!(
+        config,
+        "\n[tui]\nterminal_resize_reflow_max_rows = 0\nscreen_reader_detection_done = true\nfullscreen_transcript = false"
+    )?;
+    write_auth(codex_home.path())?;
+    let name = format!("codex-visible-reflow-{}", std::process::id());
+    let _session = TmuxSession { name: name.clone() };
+    let started = checked_output(
+        Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-x",
+                "120",
+                "-y",
+                "40",
+                "-s",
+            ])
+            .arg(&name)
+            .arg("--")
+            .arg("env")
+            .arg(format!("CODEX_HOME={}", codex_home.path().display()))
+            .args(["CODEX_SCROLLBACK_REFLOW=visible", "OPENAI_API_KEY=dummy"])
+            .args([
+                "/bin/sh",
+                "-c",
+                "printf 'shell-prefix-sentinel\\n'; exec \"$@\"",
+                "--",
+            ])
+            .arg(codex)
+            .args([
+                "--no-daemon",
+                "--no-alt-screen",
+                "-c",
+                "analytics.enabled=false",
+                "-C",
+            ])
+            .arg(&repo_root)
+            .arg("Say hi."),
+    )?;
+    let pane = stdout_text(&started).trim().to_string();
+    wait_for_capture_contains(&pane, "resize reflow sentinel", Duration::from_secs(20))?;
+    let startup = checked_output(Command::new("tmux").args([
+        "capture-pane",
+        "-p",
+        "-S",
+        "-10000",
+        "-t",
+        &pane,
+    ]))?;
+    let startup = stdout_text(&startup);
+    let after_shell = startup
+        .split_once("shell-prefix-sentinel")
+        .context("startup shell prefix")?
+        .1;
+    anyhow::ensure!(
+        after_shell
+            .lines()
+            .skip(1)
+            .take_while(|line| line.trim().is_empty())
+            .count()
+            < 8,
+        "startup inserted a blank page: {startup}"
+    );
+    let draft = "unsent-draft-preservation-sentinel";
+    check(Command::new("tmux").args(["send-keys", "-t", &pane, "-l", draft]))?;
+    wait_for_capture_contains(&pane, draft, Duration::from_secs(10))?;
+    for (width, height) in [("56", "24"), ("120", "40"), ("80", "30"), ("120", "40")] {
+        check(Command::new("tmux").args([
+            "resize-window",
+            "-t",
+            &pane,
+            "-x",
+            width,
+            "-y",
+            height,
+        ]))?;
+        sleep(Duration::from_millis(750));
+        wait_for_capture_contains(&pane, draft, Duration::from_secs(10))?;
+        let captured = checked_output(Command::new("tmux").args([
+            "capture-pane",
+            "-p",
+            "-S",
+            "-10000",
+            "-t",
+            &pane,
+        ]))?;
+        let history = stdout_text(&captured);
+        anyhow::ensure!(
+            history.contains("shell-prefix-sentinel"),
+            "shell history lost: {history}"
+        );
+        anyhow::ensure!(
+            history.contains("resize reflow sentinel"),
+            "resize lost transcript history: {history}"
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires tmux and a locally built codex binary; run with --ignored for manual resize smoke"]

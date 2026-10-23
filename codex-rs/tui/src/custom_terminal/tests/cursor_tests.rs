@@ -92,6 +92,16 @@ fn terminal_draw_repaints_the_cursor_anchor_only_when_its_style_needs_restoring(
 
 #[test]
 fn terminal_draw_repairs_styled_anchor_on_cursor_only_frames() {
+    crate::terminal_palette::with_test_default_colors(
+        crate::terminal_probe::DefaultColors {
+            fg: (220, 220, 220),
+            bg: (20, 20, 20),
+        },
+        assert_styled_anchor_on_cursor_only_frames,
+    );
+}
+
+fn assert_styled_anchor_on_cursor_only_frames() {
     let mut terminal =
         Terminal::with_options(CaptureBackend::new(/*width*/ 12, /*height*/ 2)).expect("terminal");
     let area = Rect::new(

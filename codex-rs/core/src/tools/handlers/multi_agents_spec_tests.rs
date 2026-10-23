@@ -353,7 +353,9 @@ fn wait_agent_tool_v2_uses_timeout_only_summary_output() {
         properties
             .get("timeout_ms")
             .and_then(|schema| schema.description.as_deref()),
-        Some("Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.")
+        Some(
+            "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Use -1 for no timeout: return on an agent message, completion, new user input, or cancellation. Prefer -1 when only waiting for work, or a long timeout when a deadline matters; avoid repeated short polls."
+        )
     );
     assert_eq!(parameters.required.as_ref(), None);
     assert_eq!(

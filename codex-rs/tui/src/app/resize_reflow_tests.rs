@@ -3,6 +3,27 @@ use crate::app::test_support::make_test_app;
 use crate::history_cell::PlainHistoryCell;
 use pretty_assertions::assert_eq;
 
+#[tokio::test]
+async fn unlimited_initial_replay_is_not_discarded_by_stream_consolidation() -> Result<()> {
+    let mut app = make_test_app().await;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(0);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.begin_initial_history_replay_buffer();
+    for cell in plain_history_cells(100) {
+        app.insert_history_cell_lines_with_initial_replay_buffer(&mut tui, cell.as_ref(), 80);
+    }
+    // Unlimited replay streams into the terminal queue; only capped replay
+    // retains rows in InitialHistoryReplayBuffer.
+    let before = tui.pending_history_lines_for_test().len();
+    assert!(before > 100);
+    app.finish_required_stream_reflow(&mut tui)?;
+    app.maybe_finish_stream_reflow(&mut tui)?;
+    assert_eq!(tui.pending_history_lines_for_test().len(), before);
+    app.finish_initial_history_replay_buffer(&mut tui);
+    assert!(tui.pending_history_lines_for_test().len() >= before);
+    Ok(())
+}
+
 fn plain_history_cells(count: usize) -> Vec<Arc<dyn HistoryCell>> {
     (0..count)
         .map(|index| {
@@ -19,6 +40,29 @@ fn rendered_line_text(line: &HyperlinkLine) -> String {
         .iter()
         .map(|span| span.content.as_ref())
         .collect()
+}
+
+#[tokio::test]
+async fn unlimited_native_scrollback_redraws_visible_rows_without_queuing_full_replay() -> Result<()>
+{
+    let mut app = make_test_app().await;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(0);
+    app.transcript_cells = plain_history_cells(20);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.transcript_reflow.schedule_immediate();
+    app.handle_draw_pre_render(&mut tui, Size::new(100, 40))?;
+    // Width changes debounce redraws. Make the second frame due explicitly so
+    // this tests the repaint, not wall-clock timing or the former bypass.
+    app.transcript_reflow.schedule_immediate();
+    app.maybe_run_resize_reflow(&mut tui, Size::new(100, 40))?;
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    assert_eq!(app.transcript_cells.len(), 20);
+    assert!(app.has_emitted_history_lines);
+    app.finish_required_stream_reflow(&mut tui)?;
+    app.maybe_finish_stream_reflow(&mut tui)?;
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    assert!(app.has_emitted_history_lines);
+    Ok(())
 }
 
 #[tokio::test]

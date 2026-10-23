@@ -268,6 +268,62 @@ pub(crate) fn wrap_history_hyperlink_lines(
     (wrapped, wrapped_rows)
 }
 
+/// Replace only the visible transcript tail, without inserting lines or touching
+/// terminal scrollback. Absolute positioning also avoids recording resize copies
+/// of the transcript in scrollback. Long URLs are hard-wrapped on this repaint.
+pub(crate) fn replace_visible_history<B>(
+    terminal: &mut crate::custom_terminal::Terminal<B>,
+    lines: &[HyperlinkLine],
+    composer_height: u16,
+    screen_size: Size,
+) -> io::Result<()>
+where
+    B: Backend<Error = io::Error> + Write,
+{
+    if screen_size.width == 0 || screen_size.height == 0 {
+        return Ok(());
+    }
+    let start = terminal.owned_visible_start(screen_size);
+    let composer_height = composer_height.min(screen_size.height.saturating_sub(start));
+    let budget = usize::from(
+        screen_size
+            .height
+            .saturating_sub(start)
+            .saturating_sub(composer_height),
+    );
+    // Even URL-only lines must fit one physical row: an implicit wrap here could
+    // overwrite the composer or scroll the bottom row during a resize repaint.
+    let mut wrapped = Vec::new();
+    for line in lines {
+        let rows =
+            crate::wrapping::word_wrap_lines([line.line.clone()], usize::from(screen_size.width))
+                .into_iter()
+                .map(|row| {
+                    crate::line_truncation::truncate_line_to_width(
+                        row,
+                        usize::from(screen_size.width),
+                    )
+                })
+                .collect();
+        wrapped.extend(remap_wrapped_line(line, rows));
+    }
+    let tail = &wrapped[wrapped.len().saturating_sub(budget)..];
+    terminal.clear_owned_visible_region()?;
+    for (index, line) in tail.iter().enumerate() {
+        queue!(terminal.backend_mut(), MoveTo(0, start + index as u16))?;
+        write_history_line(terminal.backend_mut(), line, usize::from(screen_size.width))?;
+    }
+    terminal.set_viewport_area(ratatui::layout::Rect::new(
+        0,
+        start + tail.len() as u16,
+        screen_size.width,
+        composer_height,
+    ));
+    terminal.note_history_rows_inserted(tail.len() as u16);
+    terminal.invalidate_viewport();
+    Ok(())
+}
+
 pub(crate) fn leading_whitespace_prefix(line: &Line<'_>) -> Line<'static> {
     let mut spans = Vec::new();
     for span in &line.spans {
@@ -297,6 +353,7 @@ fn write_history_line<W: Write>(
     line: &HyperlinkLine,
     wrap_width: usize,
 ) -> io::Result<()> {
+    let color_level = crate::terminal_palette::effective_stdout_color_level();
     let physical_rows = line.width().max(1).div_ceil(wrap_width) as u16;
     if physical_rows > 1 {
         queue!(writer, SavePosition)?;
@@ -312,11 +369,13 @@ fn write_history_line<W: Write>(
             line.line
                 .style
                 .fg
+                .map(|color| crate::terminal_palette::color_for_level(color, color_level))
                 .map(IntoCrossterm::into_crossterm)
                 .unwrap_or(CColor::Reset),
             line.line
                 .style
                 .bg
+                .map(|color| crate::terminal_palette::color_for_level(color, color_level))
                 .map(IntoCrossterm::into_crossterm)
                 .unwrap_or(CColor::Reset)
         ))
@@ -382,7 +441,22 @@ impl Command for ResetScrollRegion {
     }
 }
 
-fn write_spans<'a, I>(mut writer: &mut impl Write, content: I) -> io::Result<()>
+fn write_spans<'a, I>(writer: &mut impl Write, content: I) -> io::Result<()>
+where
+    I: IntoIterator<Item = &'a Span<'a>>,
+{
+    write_spans_for_color_level(
+        writer,
+        content,
+        crate::terminal_palette::effective_stdout_color_level(),
+    )
+}
+
+fn write_spans_for_color_level<'a, I>(
+    mut writer: &mut impl Write,
+    content: I,
+    color_level: crate::terminal_palette::StdoutColorLevel,
+) -> io::Result<()>
 where
     I: IntoIterator<Item = &'a Span<'a>>,
 {
@@ -401,8 +475,14 @@ where
             diff.queue(&mut writer)?;
             last_modifier = modifier;
         }
-        let next_fg = span.style.fg.unwrap_or(Color::Reset);
-        let next_bg = span.style.bg.unwrap_or(Color::Reset);
+        let next_fg = crate::terminal_palette::color_for_level(
+            span.style.fg.unwrap_or(Color::Reset),
+            color_level,
+        );
+        let next_bg = crate::terminal_palette::color_for_level(
+            span.style.bg.unwrap_or(Color::Reset),
+            color_level,
+        );
         if next_fg != fg || next_bg != bg {
             queue!(
                 writer,
@@ -433,6 +513,114 @@ mod tests {
     use crate::test_backend::VT100Backend;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
+
+    #[test]
+    fn inline_theme_color_does_not_dim_prose_or_drop_bold() {
+        use ratatui::style::Stylize;
+        crossterm::style::force_color_output(true);
+        let spans = [
+            Span::styled("wait_agent", Color::Rgb(127, 215, 0)),
+            Span::raw(": regular "),
+            Span::raw("bold").bold(),
+            Span::raw(" regular"),
+        ];
+        let mut output = Vec::new();
+        write_spans_for_color_level(
+            &mut output,
+            spans.iter(),
+            crate::terminal_palette::StdoutColorLevel::Ansi256,
+        )
+        .unwrap();
+        let text = String::from_utf8(output.clone()).unwrap();
+        assert!(text.contains("38;5;"));
+        assert!(!text.contains("38;2;"));
+        assert!(!text.contains("\x1b[2m"));
+        let mut parser = vt100::Parser::new(4, 80, 0);
+        parser.process(&output);
+        assert_eq!(
+            parser.screen().cell(0, 12).unwrap().fgcolor(),
+            vt100::Color::Default
+        );
+        assert!(parser.screen().cell(0, 20).unwrap().bold());
+        assert!(!parser.screen().cell(0, 25).unwrap().bold());
+    }
+
+    #[test]
+    fn visible_reflow_replaces_owned_rows_and_never_appends_resize_copies() {
+        use crate::custom_terminal::Terminal;
+        let mut terminal =
+            Terminal::with_options(VT100Backend::with_scrollback(40, 12, 200)).unwrap();
+        for index in 0..20 {
+            write!(terminal.backend_mut(), "shell {index}\r\n").unwrap();
+        }
+        terminal.set_viewport_area(Rect::new(0, 8, 40, 4));
+        terminal.note_history_rows_inserted(6);
+        let baseline = terminal.backend().vt100().screen().clone();
+        let mut baseline_history = baseline.clone();
+        baseline_history.set_scrollback(usize::MAX);
+        let history_len = baseline_history.scrollback();
+        let source = plain_hyperlink_lines(
+            (0..40)
+                .map(|i| Line::from(format!("transcript {i} with words")))
+                .collect(),
+        );
+        for (width, height) in [(40, 12), (24, 10), (70, 15), (40, 12)] {
+            terminal.backend_mut().set_size(width, height);
+            replace_visible_history(&mut terminal, &source, 4, Size::new(width, height)).unwrap();
+            terminal.resize(Size::new(width, height)).unwrap();
+            let screen = terminal.backend().vt100().screen();
+            assert!(screen.contents().contains("transcript 39"));
+            // The shell prefix and all pre-existing scrollback must survive.
+            assert_eq!(
+                screen.cell(0, 0).unwrap().contents(),
+                baseline.cell(0, 0).unwrap().contents()
+            );
+            let mut scrollback = screen.clone();
+            scrollback.set_scrollback(usize::MAX);
+            assert_eq!(scrollback.scrollback(), history_len);
+            let retained_rows = usize::from(u16::try_from(history_len).unwrap().min(height));
+            assert_eq!(
+                scrollback
+                    .rows(0, width)
+                    .take(retained_rows)
+                    .collect::<Vec<_>>(),
+                baseline_history
+                    .rows(0, width.min(40))
+                    .take(retained_rows)
+                    .collect::<Vec<_>>()
+            );
+            assert!(scrollback.contents().contains("shell 0"));
+        }
+    }
+
+    #[test]
+    fn visible_reflow_wraps_long_urls_without_scrolling_or_overwriting_composer() {
+        let mut terminal = crate::custom_terminal::Terminal::with_options(
+            VT100Backend::with_scrollback(20, 8, 100),
+        )
+        .unwrap();
+        terminal.set_viewport_area(Rect::new(0, 6, 20, 2));
+        terminal.note_history_rows_inserted(6);
+        let source = plain_hyperlink_lines(vec![Line::from(format!(
+            "https://example.com/{}",
+            "a".repeat(120)
+        ))]);
+        replace_visible_history(&mut terminal, &source, 2, Size::new(20, 8)).unwrap();
+        assert_eq!(terminal.viewport_area, Rect::new(0, 6, 20, 2));
+        assert!(
+            terminal
+                .backend()
+                .vt100()
+                .screen()
+                .cell(6, 0)
+                .unwrap()
+                .contents()
+                .is_empty()
+        );
+        let mut history = terminal.backend().vt100().screen().clone();
+        history.set_scrollback(usize::MAX);
+        assert_eq!(history.scrollback(), 0);
+    }
 
     #[test]
     fn writes_bold_then_regular_spans() {

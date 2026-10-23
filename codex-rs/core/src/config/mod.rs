@@ -1120,7 +1120,8 @@ pub struct Config {
     pub code_mode: CodeModeConfig,
 
     /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
-    /// Default: `300000` (5 minutes).
+    /// Default: `3600000` (1 hour). Empty writes also accept `yield_time_ms = -1`
+    /// to wait until process exit without a timeout.
     pub background_terminal_max_timeout: u64,
 
     /// Idle timeout for unsubscribed app-server threads, resolved at server startup.

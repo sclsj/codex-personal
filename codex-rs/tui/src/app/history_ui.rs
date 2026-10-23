@@ -364,13 +364,12 @@ impl App {
         if tui.is_owned_screen() || is_alt_screen_active {
             tui.terminal.clear_visible_screen()?;
         } else {
-            // Some terminals (Terminal.app, Warp) do not reliably drop scrollback when purge and
-            // clear are emitted as separate backend commands. Prefer a single ANSI sequence.
-            tui.terminal.clear_scrollback_and_visible_screen_ansi()?;
+            // A fresh visible view must not erase terminal scrollback owned by the user.
+            tui.terminal.clear_owned_visible_region()?;
         }
 
         let mut area = tui.terminal.viewport_area;
-        if area.y > 0 {
+        if area.y > 0 && (tui.is_owned_screen() || is_alt_screen_active) {
             // After a full clear, anchor the inline viewport at the top and redraw a fresh header
             // box. `insert_history_lines()` will shift the viewport down by the rendered height.
             area.y = 0;

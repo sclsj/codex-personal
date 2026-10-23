@@ -647,6 +647,7 @@ pub(crate) struct ChatWidget {
     newly_installed_marketplace_tab_id: Option<String>,
     // Queue of interruptive UI events deferred during an active write cycle
     interrupts: InterruptManager,
+    usage_limit_waiting: bool,
     // Accumulates the current reasoning block text to extract a header
     reasoning_buffer: String,
     // Caches the first completed bold header so later deltas do not rescan the whole block.

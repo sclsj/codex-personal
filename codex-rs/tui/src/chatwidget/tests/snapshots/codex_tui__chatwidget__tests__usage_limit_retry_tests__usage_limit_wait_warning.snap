@@ -1,0 +1,7 @@
+---
+source: tui/src/chatwidget/tests/usage_limit_retry_tests.rs
+expression: "warning.iter().map(|cell|\nlines_to_single_string(cell)).collect::<Vec<_>>().join(\"\\n\")"
+---
+⚠ You've hit your usage limit. Try again at 12:29 AM.
+  Codex will automatically resume this turn when capacity returns, or at the
+  reset time above. Press c to retry now; Esc to cancel.

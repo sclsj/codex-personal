@@ -29,7 +29,7 @@ struct WriteStdinArgs {
     #[serde(default)]
     chars: String,
     #[serde(default = "super::default_write_stdin_yield_time_ms")]
-    yield_time_ms: u64,
+    yield_time_ms: i64,
     #[serde(default)]
     max_output_tokens: Option<usize>,
 }
@@ -82,6 +82,12 @@ impl WriteStdinHandler {
         };
 
         let args: WriteStdinArgs = parse_arguments(&arguments)?;
+        if args.yield_time_ms < -1 || (args.yield_time_ms == -1 && !args.chars.is_empty()) {
+            return Err(FunctionCallError::RespondToModel(
+                "yield_time_ms must be nonnegative, or -1 for an empty write that waits until exit"
+                    .into(),
+            ));
+        }
         if turn
             .config
             .features
@@ -104,7 +110,11 @@ impl WriteStdinHandler {
                 WriteStdinRequest {
                     process_id: args.session_id,
                     input: &args.chars,
-                    yield_time_ms: args.yield_time_ms,
+                    yield_time_ms: if args.yield_time_ms == -1 {
+                        u64::MAX
+                    } else {
+                        args.yield_time_ms as u64
+                    },
                     max_output_tokens: args.max_output_tokens,
                     truncation_policy: context
                         .step_context

@@ -648,6 +648,11 @@ pub struct AdditionalContextEntry {
 #[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 pub enum Op {
+    /// Retry only the named turn's active usage-limit wait, without adding input.
+    RetryUsageLimit {
+        turn_id: String,
+        reply: oneshot::Sender<bool>,
+    },
     /// Abort current task without terminating background terminal processes.
     /// This server sends [`EventMsg::TurnAborted`] in response.
     Interrupt,
@@ -1037,6 +1042,7 @@ impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Interrupt => "interrupt",
+            Self::RetryUsageLimit { .. } => "retry_usage_limit",
             Self::InterruptIfNoPendingInput { .. } => "interrupt_if_no_pending_input",
             Self::CleanBackgroundTerminals => "clean_background_terminals",
             Self::RealtimeConversationStart(_) => "realtime_conversation_start",
@@ -2209,6 +2215,11 @@ impl ErrorEvent {
 pub struct WarningEvent {
     pub message: String,
 }
+
+/// Shared warning text used to expose the live usage-limit retry shortcut.
+pub const USAGE_LIMIT_WAIT_HINT: &str = "Codex will automatically resume this turn when capacity returns, or at the reset time above. Press c to retry now; Esc to cancel.";
+pub const USAGE_LIMIT_RETRY_NOTICE: &str =
+    "Retrying the current turn after waiting for usage capacity.";
 
 /// User-facing progress for provider-owned authentication recovery.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

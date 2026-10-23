@@ -60,6 +60,14 @@ fn stdout_color_level_for_terminal(
     has_wt_session: bool,
     has_force_color_override: bool,
 ) -> StdoutColorLevel {
+    // Apple Terminal does not implement 24-bit SGR. In particular, parsing a
+    // 38;2;r;g;b color as separate attributes can leave following prose dimmed.
+    if terminal_name == TerminalName::AppleTerminal
+        && stdout_level == StdoutColorLevel::TrueColor
+        && !has_force_color_override
+    {
+        return StdoutColorLevel::Ansi256;
+    }
     if has_wt_session && !has_force_color_override {
         return StdoutColorLevel::TrueColor;
     }
@@ -71,6 +79,31 @@ fn stdout_color_level_for_terminal(
         StdoutColorLevel::TrueColor
     } else {
         stdout_level
+    }
+}
+
+pub(crate) fn color_for_level(color: Color, level: StdoutColorLevel) -> Color {
+    match color {
+        Color::Rgb(r, g, b) if level == StdoutColorLevel::Ansi256 => {
+            // Themes repeat the same small palette across many cells. Bound the
+            // cache so arbitrary RGB content cannot cause unbounded growth.
+            thread_local! {
+                static CACHE: std::cell::RefCell<std::collections::HashMap<(u8, u8, u8), Color>> = std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            CACHE.with_borrow_mut(|cache| {
+                if let Some(color) = cache.get(&(r, g, b)) {
+                    return *color;
+                }
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                let color = best_color_for_level((r, g, b), level);
+                cache.insert((r, g, b), color);
+                color
+            })
+        }
+        Color::Rgb(r, g, b) => best_color_for_level((r, g, b), level),
+        _ => color,
     }
 }
 
@@ -505,6 +538,44 @@ mod tests {
             best_color_for_color_level((12, 34, 56), StdoutColorLevel::TrueColor),
             rgb_color((12, 34, 56))
         );
+    }
+
+    #[test]
+    fn apple_terminal_caps_misreported_truecolor() {
+        assert_eq!(
+            stdout_color_level_for_terminal(
+                StdoutColorLevel::TrueColor,
+                TerminalName::AppleTerminal,
+                false,
+                false
+            ),
+            StdoutColorLevel::Ansi256
+        );
+        assert_eq!(
+            stdout_color_level_for_terminal(
+                StdoutColorLevel::TrueColor,
+                TerminalName::AppleTerminal,
+                false,
+                true
+            ),
+            StdoutColorLevel::TrueColor
+        );
+    }
+
+    #[test]
+    fn quantization_preserves_named_colors_and_truecolor_terminals() {
+        assert_eq!(
+            color_for_level(Color::Cyan, StdoutColorLevel::Ansi256),
+            Color::Cyan
+        );
+        assert_eq!(
+            color_for_level(rgb_color((127, 215, 0)), StdoutColorLevel::TrueColor),
+            rgb_color((127, 215, 0))
+        );
+        assert!(matches!(
+            color_for_level(rgb_color((127, 215, 0)), StdoutColorLevel::Ansi256),
+            Color::Indexed(_)
+        ));
     }
 
     #[test]

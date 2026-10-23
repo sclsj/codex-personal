@@ -23,9 +23,9 @@ fn exec_command_tool_matches_expected_spec() {
             .to_string()
     };
     let yield_time_ms_description = if cfg!(windows) {
-        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
+        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. Defaults to 10000 ms; effective range on Windows is 10000-1800000 ms (30 minutes). For long unattended jobs, request a long wait to avoid unnecessary polling turns. When called inside functions.exec, give its first-line @exec pragma an equally long or longer positive yield_time_ms, and use a similarly long functions.wait if it yields. Use shorter waits for interactive prompts or intermediate progress checks. This is an observation window, not a command-killing timeout."
     } else {
-        "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
+        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. Defaults to 10000 ms; effective range is 250-1800000 ms (30 minutes). For long unattended jobs, request a long wait to avoid unnecessary polling turns. When called inside functions.exec, give its first-line @exec pragma an equally long or longer positive yield_time_ms, and use a similarly long functions.wait if it yields. Use shorter waits for interactive prompts or intermediate progress checks. This is an observation window, not a command-killing timeout."
     };
 
     let mut properties = BTreeMap::from([
@@ -111,7 +111,7 @@ fn write_stdin_tool_matches_expected_spec() {
         (
             "yield_time_ms".to_string(),
             JsonSchema::number(Some(
-                "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.".to_string(),
+                "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-3600000 ms by default. For empty writes only, -1 waits until command exit without a timeout, while remaining interruptible. Prefer -1 for long unattended jobs to avoid empty polling turns; choose a finite wait when you need to inspect intermediate output or interact with a prompt. When called inside functions.exec, use a long positive enclosing yield_time_ms (for example 3600000), and a similarly long functions.wait if needed, to avoid polling the wrapper instead; -1 belongs to write_stdin, not the wrapper.".to_string(),
             )),
         ),
         (

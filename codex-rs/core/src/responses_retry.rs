@@ -33,6 +33,7 @@ pub(crate) struct ResponsesStreamRetryState {
     retries: u64,
     connection_retries: u64,
     connection_retry_delay: Duration,
+    usage_limit_reset_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Default for ResponsesStreamRetryState {
@@ -41,6 +42,7 @@ impl Default for ResponsesStreamRetryState {
             retries: 0,
             connection_retries: 0,
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
+            usage_limit_reset_at: None,
         }
     }
 }
@@ -64,6 +66,15 @@ pub(crate) async fn handle_response_stream_error(
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
     let turn_context = &step_context.turn;
+    if crate::usage_limit_wait::should_wait(&err, turn_context) {
+        return crate::usage_limit_wait::wait(
+            &mut retry_state.usage_limit_reset_at,
+            err,
+            sess,
+            turn_context,
+        )
+        .await;
+    }
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {

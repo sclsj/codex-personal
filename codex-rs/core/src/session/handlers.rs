@@ -671,6 +671,11 @@ pub(super) async fn submission_loop(
                     request_user_input_response(&sess, id, response).await;
                     false
                 }
+                Op::RetryUsageLimit { turn_id, reply } => {
+                    let retried = crate::usage_limit_wait::retry_now(&sess, &turn_id);
+                    let _ = reply.send(retried);
+                    false
+                }
                 Op::RequestPermissionsResponse { id, response } => {
                     request_permissions_response(&sess, id, response).await;
                     false

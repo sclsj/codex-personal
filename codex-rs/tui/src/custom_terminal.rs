@@ -482,22 +482,38 @@ where
         Ok(())
     }
 
-    /// Hard-reset scrollback + visible screen using an explicit ANSI sequence.
-    ///
-    /// Some terminals behave more reliably when purge + clear are emitted as a
-    /// single ANSI sequence instead of separate backend commands.
-    pub fn clear_scrollback_and_visible_screen_ansi(&mut self) -> io::Result<()> {
+    /// First visible row owned by this Codex instance. Rows above it and all
+    /// scrollback belong to the terminal, not to this repaint.
+    pub(crate) fn owned_visible_start(&self, screen_size: Size) -> u16 {
+        self.viewport_area
+            .top()
+            .saturating_sub(self.visible_history_rows)
+            .min(screen_size.height.saturating_sub(1))
+    }
+
+    /// Clear only Codex's visible rows. Never scroll a blank page into history,
+    /// erase the shell's prefix, or purge terminal scrollback.
+    pub fn clear_owned_visible_region(&mut self) -> io::Result<()> {
         if self.viewport_area.is_empty() {
             return Ok(());
         }
-
-        // Reset scroll region + style state, home cursor, clear screen, purge scrollback.
-        // The order matches the common shell `clear && printf '\\e[3J'` behavior.
-        write!(self.backend, "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H")?;
-        std::io::Write::flush(&mut self.backend)?;
-        self.last_known_cursor_pos = Position { x: 0, y: 0 };
+        let size = self.size()?;
+        let start = self.owned_visible_start(size);
+        self.clear_native_rows_from(start, size)?;
+        let mut area = self.viewport_area;
+        area.y = start;
+        self.set_viewport_area(area);
         self.visible_history_rows = 0;
-        self.previous_buffer_mut().reset();
+        self.invalidate_viewport();
+        Ok(())
+    }
+
+    /// Unlike ED0, per-row EL never asks the terminal to archive the cleared
+    /// screen in scrollback, even when Codex owns the top visible row.
+    pub(crate) fn clear_native_rows_from(&mut self, start: u16, size: Size) -> io::Result<()> {
+        crate::native_scrollback::clear_visible_rows(&mut self.backend, start, size.height)?;
+        self.set_cursor_position(Position::new(0, start))?;
+        self.invalidate_viewport();
         Ok(())
     }
 
@@ -506,6 +522,14 @@ where
             .visible_history_rows
             .saturating_add(inserted_rows)
             .min(self.viewport_area.top());
+    }
+
+    pub(crate) fn visible_history_rows(&self) -> u16 {
+        self.visible_history_rows
+    }
+
+    pub(crate) fn restore_visible_history_rows(&mut self, rows: u16) {
+        self.visible_history_rows = rows.min(self.viewport_area.top());
     }
 
     /// Clears the inactive buffer and swaps it with the current buffer
@@ -647,6 +671,21 @@ fn draw<I>(writer: &mut impl Write, commands: I) -> io::Result<()>
 where
     I: Iterator<Item = DrawCommand>,
 {
+    draw_for_color_level(
+        writer,
+        commands,
+        crate::terminal_palette::effective_stdout_color_level(),
+    )
+}
+
+fn draw_for_color_level<I>(
+    writer: &mut impl Write,
+    commands: I,
+    color_level: crate::terminal_palette::StdoutColorLevel,
+) -> io::Result<()>
+where
+    I: Iterator<Item = DrawCommand>,
+{
     // Disabled crossterm colors emit an empty SGR that also resets non-color attributes.
     let color_enabled = !Colored::ansi_color_disabled_memoized();
     let mut fg = Color::Reset;
@@ -683,16 +722,18 @@ where
                     diff.queue(writer)?;
                     modifier = cell.modifier;
                 }
-                if color_enabled && (cell.fg != fg || cell.bg != bg) {
+                let next_fg = crate::terminal_palette::color_for_level(cell.fg, color_level);
+                let next_bg = crate::terminal_palette::color_for_level(cell.bg, color_level);
+                if color_enabled && (next_fg != fg || next_bg != bg) {
                     queue!(
                         writer,
                         SetColors(Colors::new(
-                            cell.fg.into_crossterm(),
-                            cell.bg.into_crossterm()
+                            next_fg.into_crossterm(),
+                            next_bg.into_crossterm()
                         ))
                     )?;
-                    fg = cell.fg;
-                    bg = cell.bg;
+                    fg = next_fg;
+                    bg = next_bg;
                 }
 
                 if hyperlink_changed && let Some(destination) = destination {
@@ -704,8 +745,9 @@ where
             DrawCommand::ClearToEnd { bg: clear_bg, .. } => {
                 queue!(writer, SetAttribute(crossterm::style::Attribute::Reset))?;
                 modifier = Modifier::empty();
-                queue!(writer, SetBackgroundColor((*clear_bg).into_crossterm()))?;
-                bg = *clear_bg;
+                fg = Color::Reset;
+                bg = crate::terminal_palette::color_for_level(*clear_bg, color_level);
+                queue!(writer, SetBackgroundColor(bg.into_crossterm()))?;
                 queue!(writer, Clear(crossterm::terminal::ClearType::UntilNewLine))?;
             }
         }
@@ -742,8 +784,12 @@ impl ModifierDiff {
         if removed.contains(Modifier::REVERSED) {
             queue!(w, SetAttribute(CAttribute::NoReverse))?;
         }
-        if removed.contains(Modifier::BOLD) {
+        let intensity_reset = removed.intersects(Modifier::BOLD | Modifier::DIM);
+        if intensity_reset {
             queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
+            if self.to.contains(Modifier::BOLD) {
+                queue!(w, SetAttribute(CAttribute::Bold))?;
+            }
             if self.to.contains(Modifier::DIM) {
                 queue!(w, SetAttribute(CAttribute::Dim))?;
             }
@@ -753,9 +799,6 @@ impl ModifierDiff {
         }
         if removed.contains(Modifier::UNDERLINED) {
             queue!(w, SetAttribute(CAttribute::NoUnderline))?;
-        }
-        if removed.contains(Modifier::DIM) {
-            queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
         }
         if removed.contains(Modifier::CROSSED_OUT) {
             queue!(w, SetAttribute(CAttribute::NotCrossedOut))?;
@@ -768,7 +811,7 @@ impl ModifierDiff {
         if added.contains(Modifier::REVERSED) {
             queue!(w, SetAttribute(CAttribute::Reverse))?;
         }
-        if added.contains(Modifier::BOLD) {
+        if added.contains(Modifier::BOLD) && !intensity_reset {
             queue!(w, SetAttribute(CAttribute::Bold))?;
         }
         if added.contains(Modifier::ITALIC) {
@@ -777,7 +820,7 @@ impl ModifierDiff {
         if added.contains(Modifier::UNDERLINED) {
             queue!(w, SetAttribute(CAttribute::Underlined))?;
         }
-        if added.contains(Modifier::DIM) {
+        if added.contains(Modifier::DIM) && !intensity_reset {
             queue!(w, SetAttribute(CAttribute::Dim))?;
         }
         if added.contains(Modifier::CROSSED_OUT) {
@@ -815,6 +858,135 @@ mod tests {
 
     #[path = "cursor_tests.rs"]
     mod cursor;
+
+    #[test]
+    fn clearing_unclaimed_startup_view_does_not_emit_blank_pages_or_erases() {
+        let backend = CaptureBackend::new(80, 24);
+        let mut terminal = Terminal::with_options(backend).expect("terminal");
+        terminal
+            .clear_owned_visible_region()
+            .expect("clear owned screen");
+        let output = terminal.backend().output();
+        assert!(output.is_empty());
+        assert_eq!(terminal.viewport_area.y, 0);
+    }
+
+    #[test]
+    fn clearing_owned_rows_preserves_shell_prefix_and_scrollback() {
+        let mut terminal =
+            Terminal::with_options(VT100Backend::with_scrollback(80, 24, 100)).expect("terminal");
+        for index in 0..30 {
+            write!(terminal.backend_mut(), "shell {index}\r\n").expect("shell output");
+        }
+        let before = terminal.backend().vt100().screen().clone();
+        terminal.set_viewport_area(Rect::new(0, 23, 80, 1));
+        terminal.note_history_rows_inserted(2);
+        terminal
+            .clear_owned_visible_region()
+            .expect("clear owned screen");
+        assert_eq!(terminal.viewport_area.y, 21);
+        assert_eq!(
+            terminal
+                .backend()
+                .vt100()
+                .screen()
+                .rows(0, 80)
+                .take(21)
+                .collect::<Vec<_>>(),
+            before.rows(0, 80).take(21).collect::<Vec<_>>()
+        );
+        let mut before_history = before;
+        before_history.set_scrollback(usize::MAX);
+        let mut history = terminal.backend().vt100().screen().clone();
+        history.set_scrollback(usize::MAX);
+        assert_eq!(history.scrollback(), before_history.scrollback());
+        let rows = history.scrollback();
+        assert_eq!(
+            history.rows(0, 80).take(rows).collect::<Vec<_>>(),
+            before_history.rows(0, 80).take(rows).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn native_history_ownership_survives_an_alternate_screen_round_trip() {
+        let mut terminal = Terminal::with_options(CaptureBackend::new(80, 24)).unwrap();
+        let native_area = Rect::new(0, 20, 80, 4);
+        terminal.set_viewport_area(native_area);
+        terminal.note_history_rows_inserted(17);
+        let saved_rows = terminal.visible_history_rows();
+        terminal.set_viewport_area(Rect::new(0, 0, 80, 24));
+        terminal.set_viewport_area(native_area);
+        terminal.restore_visible_history_rows(saved_rows);
+        assert_eq!(terminal.owned_visible_start(Size::new(80, 24)), 3);
+    }
+
+    #[test]
+    fn removing_dim_does_not_also_remove_retained_bold() {
+        let mut output = Vec::new();
+        ModifierDiff {
+            from: Modifier::BOLD | Modifier::DIM,
+            to: Modifier::BOLD,
+        }
+        .queue(&mut output)
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "\x1b[22m\x1b[1m");
+    }
+
+    #[test]
+    fn live_drawing_quantizes_theme_rgb_for_ansi256() {
+        crossterm::style::force_color_output(true);
+        let mut cell = ratatui::buffer::Cell::default();
+        cell.set_symbol("x");
+        cell.set_fg(Color::Rgb(127, 215, 0));
+        let mut output = Vec::new();
+        draw_for_color_level(
+            &mut output,
+            [DrawCommand::Put { x: 0, y: 0, cell }].into_iter(),
+            crate::terminal_palette::StdoutColorLevel::Ansi256,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("38;5;"));
+        assert!(!output.contains("38;2;"));
+    }
+
+    #[test]
+    fn clearing_a_row_does_not_leave_the_next_row_with_stale_color_tracking() {
+        crossterm::style::force_color_output(true);
+        let mut cell = ratatui::buffer::Cell::default();
+        cell.set_symbol("x");
+        cell.set_fg(Color::Cyan);
+        let commands = [
+            DrawCommand::Put {
+                x: 0,
+                y: 0,
+                cell: cell.clone(),
+            },
+            DrawCommand::ClearToEnd {
+                x: 1,
+                y: 0,
+                bg: Color::Reset,
+            },
+            DrawCommand::Put { x: 0, y: 1, cell },
+        ];
+        let mut output = Vec::new();
+        draw_for_color_level(
+            &mut output,
+            commands.into_iter(),
+            crate::terminal_palette::StdoutColorLevel::Ansi256,
+        )
+        .unwrap();
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(&output);
+        assert_eq!(
+            parser.screen().cell(0, 0).unwrap().fgcolor(),
+            parser.screen().cell(1, 0).unwrap().fgcolor()
+        );
+        assert_ne!(
+            parser.screen().cell(1, 0).unwrap().fgcolor(),
+            vt100::Color::Default
+        );
+    }
 
     struct CaptureBackend {
         output: Vec<u8>,

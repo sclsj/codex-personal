@@ -94,6 +94,7 @@ impl Handler {
 
         let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         let timeout_ms = match timeout_ms {
+            -1 => -1,
             ms if ms <= 0 => {
                 return Err(FunctionCallError::RespondToModel(
                     "timeout_ms must be greater than zero".to_owned(),
@@ -178,9 +179,17 @@ impl Handler {
                 futures.push(wait_for_final_status(session, id, rx));
             }
             let mut results = Vec::new();
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            let deadline = (timeout_ms != -1)
+                .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
             loop {
-                match timeout_at(deadline, futures.next()).await {
+                let next = async {
+                    match deadline {
+                        Some(deadline) => timeout_at(deadline, futures.next()).await,
+                        None => Ok(futures.next().await),
+                    }
+                }
+                .await;
+                match next {
                     Ok(Some(Ok(Some(result)))) => {
                         results.push(result);
                         break;

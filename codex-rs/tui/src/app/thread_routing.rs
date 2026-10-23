@@ -662,6 +662,28 @@ impl App {
         op: &AppCommand,
     ) -> Result<bool> {
         match op {
+            AppCommand::RetryUsageLimit => {
+                if let Some(turn_id) = self.active_turn_id_for_thread(thread_id).await {
+                    let request_handle = app_server.request_handle();
+                    let request_id = app_server.next_request_id();
+                    tokio::spawn(async move {
+                        let request = ClientRequest::TurnRetryUsageLimit {
+                            request_id,
+                            params: codex_app_server_protocol::TurnRetryUsageLimitParams {
+                                thread_id: thread_id.to_string(),
+                                turn_id,
+                            },
+                        };
+                        let result = request_handle
+                            .request_typed::<codex_app_server_protocol::TurnRetryUsageLimitResponse>(request)
+                            .await;
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "turn/retryUsageLimit failed in TUI");
+                        }
+                    });
+                }
+                Ok(true)
+            }
             AppCommand::Interrupt => {
                 let mut turn_id = self
                     .active_turn_id_for_thread(thread_id)

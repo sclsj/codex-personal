@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "retried": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "retried"
+  ],
+  "title": "TurnRetryUsageLimitResponse",
+  "type": "object"
+}

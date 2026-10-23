@@ -310,7 +310,7 @@ fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
 #[cfg(windows)]
 #[test]
 fn initial_exec_yield_time_uses_windows_floor() {
-    let above_max_yield_time_ms = crate::unified_exec::MAX_YIELD_TIME_MS + 1;
+    let above_max_yield_time_ms = crate::unified_exec::MAX_INITIAL_EXEC_YIELD_TIME_MS + 1;
 
     assert_eq!(
         clamp_yield_time(/*yield_time_ms*/ 1_000),
@@ -327,7 +327,7 @@ fn initial_exec_yield_time_uses_windows_floor() {
     assert_eq!(clamp_yield_time(/*yield_time_ms*/ 10_000), 10_000);
     assert_eq!(
         clamp_yield_time(/*yield_time_ms*/ above_max_yield_time_ms),
-        crate::unified_exec::MAX_YIELD_TIME_MS
+        crate::unified_exec::MAX_INITIAL_EXEC_YIELD_TIME_MS
     );
 }
 
@@ -341,8 +341,31 @@ fn initial_exec_yield_time_has_no_platform_floor() {
     );
 }
 
+#[test]
+fn initial_exec_yield_time_accepts_long_waits_and_caps_at_thirty_minutes() {
+    for time_ms in [10_000, 30_000, 30_001, 60_000, 1_800_000] {
+        assert_eq!(clamp_yield_time(time_ms), time_ms);
+    }
+    for time_ms in [1_800_001, 3_600_000, u64::MAX] {
+        assert_eq!(clamp_yield_time(time_ms), 1_800_000);
+    }
+    let minimum = if cfg!(windows) {
+        crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS
+    } else {
+        crate::unified_exec::MIN_YIELD_TIME_MS
+    };
+    assert_eq!(clamp_yield_time(0), minimum);
+    // Raising the initial wait must not extend waits after interactive input.
+    assert_eq!(crate::unified_exec::MAX_YIELD_TIME_MS, 30_000);
+}
+
+#[test_case::test_case(false; "finite")]
+#[test_case::test_case(true; "indefinite")]
 #[tokio::test]
-async fn output_collection_stays_bounded_across_repeated_drains() {
+async fn output_collection_stays_bounded_across_repeated_drains(indefinite: bool) {
+    if indefinite {
+        tokio::time::pause();
+    }
     let chunks: [&[u8]; 4] = [b"01234567", b"89ABCDEF", b"ghijklmnopq", b"rs"];
     let output_buffer = Arc::new(tokio::sync::Mutex::new(OutputBuffers::<10>::default()));
     let output_notify = Arc::new(Notify::new());
@@ -359,10 +382,10 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
     };
 
-    let collect = UnifiedExecProcessManager::collect_output_until_deadline(
+    let collect = UnifiedExecProcessManager::collect_output(
         &output,
         /*pause_state*/ None,
-        Instant::now() + Duration::from_secs(5),
+        (!indefinite).then(|| Instant::now() + Duration::from_secs(5)),
     );
     let produce = async {
         for chunk in chunks {
@@ -380,6 +403,9 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
             .expect("collector should drain each chunk");
         }
 
+        if indefinite {
+            tokio::time::sleep(Duration::from_secs(7_200)).await;
+        }
         output_closed.store(true, Ordering::Release);
         cancellation_token.cancel();
         output_closed_notify.notify_waiters();

@@ -1,0 +1,178 @@
+//! Wait inside the original request loop; never manufacture a new user turn.
+
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+use chrono::DateTime;
+use chrono::Utc;
+use codex_features::Feature;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::RateLimitSnapshot;
+use codex_protocol::protocol::USAGE_LIMIT_RETRY_NOTICE;
+use codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT;
+use codex_protocol::protocol::WarningEvent;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct UsageLimitWait {
+    turn_id: String,
+    retry: Notify,
+}
+
+// Dropping the request future on interruption also removes its retry handle.
+struct WaitGuard<'a>(&'a codex_extension_api::ExtensionData);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.remove::<UsageLimitWait>();
+    }
+}
+
+pub(crate) fn should_wait(err: &CodexErr, turn: &TurnContext) -> bool {
+    turn.config.features.enabled(Feature::AutoResumeUsageLimits)
+        && matches!(err.details(), CodexErrorDetails::UsageLimitReached(e) if e.resets_at.is_some())
+}
+
+pub(crate) fn retry_now(sess: &Session, turn_id: &str) -> bool {
+    if let Some(wait) = sess.services.thread_extension_data.get::<UsageLimitWait>()
+        && wait.turn_id == turn_id
+    {
+        wait.retry.notify_one();
+        return true;
+    }
+    false
+}
+
+/// Sparse, unknown, exhausted, or unrelated quota buckets cannot prove recovery.
+fn has_capacity(
+    snapshot: &RateLimitSnapshot,
+    limit_id: &str,
+    ordinary_allowed: Option<bool>,
+) -> bool {
+    snapshot.limit_id.as_deref().unwrap_or("codex") == limit_id
+        && snapshot.rate_limit_reached_type.is_none()
+        && snapshot.spend_control_reached != Some(true)
+        && if limit_id == "codex" {
+            ordinary_allowed == Some(true)
+        } else {
+            (snapshot.primary.is_some() || snapshot.secondary.is_some())
+                && [&snapshot.primary, &snapshot.secondary]
+                    .into_iter()
+                    .flatten()
+                    .all(|window| window.used_percent.is_finite() && window.used_percent < 100.0)
+        }
+}
+
+async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -> bool {
+    let Some((auth, factory)) = sess
+        .services
+        .auth_manager
+        .auth_with_http_client_factory()
+        .await
+    else {
+        return false;
+    };
+    if !auth.uses_codex_backend() {
+        return false;
+    }
+    let client = codex_backend_client::Client::from_auth(
+        turn.config.chatgpt_base_url.clone(),
+        &auth,
+        factory,
+    );
+    match client.get_rate_limits_with_reset_credits().await {
+        Ok(response) => {
+            for snapshot in response.rate_limits {
+                if has_capacity(&snapshot, limit_id, response.ordinary_usage_allowed) {
+                    sess.update_rate_limits(turn, snapshot).await;
+                    return true;
+                }
+            }
+            false
+        }
+        Err(error) => {
+            tracing::debug!(%error, "usage-limit recovery check failed; retaining reset timer");
+            false
+        }
+    }
+}
+
+pub(crate) async fn wait(
+    previous_reset: &mut Option<DateTime<Utc>>,
+    err: CodexErr,
+    sess: &Session,
+    turn: &TurnContext,
+) -> Result<(), CodexErr> {
+    let CodexErrorDetails::UsageLimitReached(error) = err.details() else {
+        return Err(err);
+    };
+    let Some(reset_at) = error.resets_at else {
+        return Err(err);
+    };
+    let limit_id = error
+        .rate_limits
+        .as_ref()
+        .and_then(|snapshot| snapshot.limit_id.as_deref())
+        .unwrap_or("codex");
+    let now = Utc::now();
+    // A server that keeps returning an expired deadline must not cause a hot loop.
+    let delay = if *previous_reset == Some(reset_at) && reset_at <= now {
+        POLL_INTERVAL
+    } else {
+        reset_at
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or_default()
+            .saturating_add(Duration::from_secs(1))
+    };
+    *previous_reset = Some(reset_at);
+    let deadline = tokio::time::Instant::now() + delay;
+    let store = &sess.services.thread_extension_data;
+    store.insert(UsageLimitWait {
+        turn_id: turn.sub_id.clone(),
+        retry: Notify::new(),
+    });
+    let _guard = WaitGuard(store);
+    let wait = store
+        .get::<UsageLimitWait>()
+        .expect("registered usage-limit wait");
+    sess.send_event(
+        turn,
+        EventMsg::Warning(WarningEvent {
+            message: format!("{err}\n{USAGE_LIMIT_WAIT_HINT}"),
+        }),
+    )
+    .await;
+    let poll = async {
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            if tokio::time::timeout(POLL_TIMEOUT, capacity_returned(sess, turn, limit_id))
+                .await
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = tokio::time::sleep_until(deadline) => {},
+        _ = wait.retry.notified() => {},
+        _ = poll => {},
+    }
+    sess.send_event(
+        turn,
+        EventMsg::Warning(WarningEvent {
+            message: USAGE_LIMIT_RETRY_NOTICE.to_string(),
+        }),
+    )
+    .await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "usage_limit_wait_tests.rs"]
+mod tests;

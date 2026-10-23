@@ -142,6 +142,128 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::text::Line;
 
+    fn draw_append_fixture(
+        terminal: &mut CustomTerminal<VT100Backend>,
+        size: ratatui::layout::Size,
+    ) {
+        let area = terminal.viewport_area;
+        terminal
+            .draw_with_size(size, |frame| {
+                let buffer = frame.buffer_mut();
+                buffer.set_string(0, area.y, "unsent-draft", ratatui::style::Style::default());
+                buffer.set_string(
+                    0,
+                    area.bottom() - 1,
+                    "live-footer",
+                    ratatui::style::Style::default(),
+                );
+                frame.set_cursor_position((1, area.y));
+            })
+            .expect("draw append fixture");
+    }
+
+    #[test]
+    fn append_resize_growth_keeps_history_and_composer_together() {
+        use super::scrollback::ScrollbackStrategy;
+        use super::update_append_viewport;
+        use ratatui::layout::Size;
+
+        let mut terminal = CustomTerminal::with_options(VT100Backend::with_scrollback(40, 6, 100))
+            .expect("terminal");
+        write!(terminal.backend_mut(), "shell-prefix\r\nhistory-tail").expect("history");
+        terminal.set_viewport_area(Rect::new(0, 3, 40, 3));
+        draw_append_fixture(&mut terminal, Size::new(40, 6));
+        for size in [Size::new(80, 12), Size::new(120, 40), Size::new(364, 95)] {
+            terminal.backend_mut().set_size(size.width, size.height);
+            update_append_viewport(&mut terminal, 3, size, None, ScrollbackStrategy::Standard)
+                .expect("resize append viewport");
+            draw_append_fixture(&mut terminal, size);
+            assert_eq!(
+                terminal.viewport_area.y, 3,
+                "growth must not insert a blank page"
+            );
+            let contents = terminal.backend().vt100().screen().contents();
+            assert!(contents.contains("shell-prefix"), "{contents}");
+            assert!(contents.contains("history-tail"), "{contents}");
+            assert_eq!(contents.matches("live-footer").count(), 1, "{contents}");
+            assert_eq!(contents.matches("unsent-draft").count(), 1, "{contents}");
+        }
+    }
+
+    #[test]
+    fn append_resize_clears_relocated_footer_not_pre_resize_coordinates() {
+        use super::scrollback::ScrollbackStrategy;
+        use super::update_append_viewport;
+        use ratatui::layout::Size;
+
+        for has_cursor_report in [false, true] {
+            let mut terminal =
+                CustomTerminal::with_options(VT100Backend::with_scrollback(40, 12, 100))
+                    .expect("terminal");
+            write!(terminal.backend_mut(), "\x1b[9;1Hhistory-tail").expect("history");
+            terminal.set_viewport_area(Rect::new(0, 9, 40, 3));
+            draw_append_fixture(&mut terminal, Size::new(40, 12));
+            // Model a terminal moving its bottom six rows up while shrinking.
+            write!(terminal.backend_mut(), "\x1b[6S").expect("physical resize shift");
+            terminal.backend_mut().set_size(40, 6);
+            let relocated = has_cursor_report.then_some(Rect::new(0, 3, 40, 3));
+            update_append_viewport(
+                &mut terminal,
+                3,
+                Size::new(40, 6),
+                relocated,
+                ScrollbackStrategy::Standard,
+            )
+            .expect("shrink append viewport");
+            draw_append_fixture(&mut terminal, Size::new(40, 6));
+            for size in [Size::new(80, 24), Size::new(20, 24), Size::new(120, 40)] {
+                terminal.backend_mut().set_size(size.width, size.height);
+                update_append_viewport(&mut terminal, 3, size, None, ScrollbackStrategy::Standard)
+                    .expect("resize again");
+                draw_append_fixture(&mut terminal, size);
+                assert_eq!(terminal.viewport_area.y, 3);
+                let contents = terminal.backend().vt100().screen().contents();
+                assert!(contents.contains("history-tail"), "{contents}");
+                assert_eq!(contents.matches("live-footer").count(), 1, "{contents}");
+                assert_eq!(contents.matches("unsent-draft").count(), 1, "{contents}");
+            }
+        }
+    }
+
+    #[test]
+    fn append_resize_unchanged_cursor_preserves_history_while_making_room() {
+        use super::scrollback::ScrollbackStrategy;
+        use super::update_append_viewport;
+        use ratatui::layout::Size;
+
+        let mut terminal = CustomTerminal::with_options(VT100Backend::with_scrollback(40, 12, 100))
+            .expect("terminal");
+        write!(
+            terminal.backend_mut(),
+            "shell-prefix\x1b[8;1Hhistory-a\r\nhistory-b"
+        )
+        .expect("history");
+        let old_area = Rect::new(0, 9, 40, 3);
+        terminal.set_viewport_area(old_area);
+        draw_append_fixture(&mut terminal, Size::new(40, 12));
+        // This terminal clips the old footer but leaves the cursor/draft at row 9.
+        terminal.backend_mut().set_size(40, 10);
+        update_append_viewport(
+            &mut terminal,
+            3,
+            Size::new(40, 10),
+            Some(old_area),
+            ScrollbackStrategy::Standard,
+        )
+        .expect("fit composer without erasing history");
+        draw_append_fixture(&mut terminal, Size::new(40, 10));
+        assert_eq!(terminal.viewport_area.y, 7);
+        let contents = terminal.backend().vt100().screen().contents();
+        assert!(contents.contains("history-a"), "{contents}");
+        assert!(contents.contains("history-b"), "{contents}");
+        assert_eq!(contents.matches("live-footer").count(), 1, "{contents}");
+    }
+
     #[test]
     fn unfocused_notification_condition_is_suppressed_when_focused() {
         assert!(!should_emit_notification(
@@ -477,7 +599,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
     set_panic_hook();
 
     #[cfg(unix)]
-    let backend = CrosstermBackend::new(stdout());
+    let mut backend = CrosstermBackend::new(stdout());
 
     #[cfg(unix)]
     let startup_probe = {
@@ -523,8 +645,17 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
     let cursor_pos = match startup_probe.cursor_position {
         Some(pos) => pos,
         None => {
-            tracing::warn!("initial cursor position probe timed out; defaulting to origin");
-            Position { x: 0, y: 0 }
+            // Without CPR we cannot safely erase from an invented origin. Claim
+            // one fresh row at the bottom, preserving everything above it in
+            // the visible screen/scrollback, rather than scrolling a blank page.
+            tracing::warn!("initial cursor position probe timed out; claiming a fresh bottom row");
+            let row = backend.size()?.height.saturating_sub(1);
+            execute!(
+                backend,
+                crossterm::cursor::MoveTo(0, row),
+                crossterm::style::Print("\r\n")
+            )?;
+            Position { x: 0, y: row }
         }
     };
 
@@ -669,6 +800,7 @@ pub struct Tui {
     ambient_pet_image_state: crate::pets::PetImageRenderState,
     pet_picker_preview_image_state: crate::pets::PetImageRenderState,
     alt_saved_viewport: Option<ratatui::layout::Rect>,
+    alt_saved_history_rows: u16,
     #[cfg(unix)]
     suspend_context: SuspendContext,
     // True when an overlay or the owned transcript uses the alternate screen.
@@ -709,6 +841,60 @@ where
     terminal.clear_after_position(clear_position)
 }
 
+/// Native history must preserve the live UI while source reflow is debounced
+/// (or disabled in append mode).
+/// Follow the terminal's relocated cursor, keep the composer beside existing output
+/// when the screen grows, and clear only the old/new live viewport footprint.
+fn update_append_viewport<B>(
+    terminal: &mut CustomTerminal<B>,
+    height: u16,
+    screen_size: Size,
+    relocated_area: Option<Rect>,
+    scrollback: ScrollbackStrategy,
+) -> Result<bool>
+where
+    B: Backend<Error = io::Error> + Write,
+{
+    let previous_area = terminal.viewport_area;
+    let size_changed = screen_size != terminal.last_known_screen_size;
+    let mut old_area = relocated_area.unwrap_or(previous_area);
+    if relocated_area.is_none()
+        && screen_size.height < terminal.last_known_screen_size.height
+        && previous_area.bottom() == terminal.last_known_screen_size.height
+    {
+        // If CPR is unavailable, account for the usual bottom-aligned shrink
+        // without scrolling history a second time. Growth must not create a gap.
+        old_area.y = old_area
+            .y
+            .saturating_sub(terminal.last_known_screen_size.height - screen_size.height);
+    }
+    old_area.y = old_area.y.min(screen_size.height.saturating_sub(1));
+    let mut area = old_area;
+    area.width = screen_size.width;
+    area.height = height.min(screen_size.height);
+    if area.bottom() > screen_size.height {
+        scrollback.grow_viewport(
+            terminal,
+            old_area.top(),
+            screen_size,
+            area.bottom() - screen_size.height,
+        )?;
+        area.y = screen_size.height - area.height;
+    }
+    if area != previous_area || size_changed || relocated_area.is_some() {
+        let clear_y = if previous_area.is_empty() {
+            area.y
+        } else {
+            old_area.y.min(area.y)
+        };
+        terminal.clear_native_rows_from(clear_y, screen_size)?;
+        terminal.set_viewport_area(area);
+        terminal.invalidate_viewport();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl Tui {
     pub(crate) fn is_alt_screen_enabled(&self) -> bool {
         self.alt_screen_enabled
@@ -746,6 +932,7 @@ impl Tui {
             ambient_pet_image_state: crate::pets::PetImageRenderState::default(),
             pet_picker_preview_image_state: crate::pets::PetImageRenderState::default(),
             alt_saved_viewport: None,
+            alt_saved_history_rows: 0,
             #[cfg(unix)]
             suspend_context: SuspendContext::new(),
             alt_screen_active: Arc::new(AtomicBool::new(false)),
@@ -899,6 +1086,8 @@ impl Tui {
             if let Some(saved) = saved {
                 // The panic hook returned to the main screen; clear only its inline viewport.
                 self.terminal.set_viewport_area(saved);
+                self.terminal
+                    .restore_visible_history_rows(self.alt_saved_history_rows);
             }
             self.terminal.hide_cursor()?;
             self.enter_alt_screen()?;
@@ -1099,6 +1288,7 @@ impl Tui {
         }
         if let Ok(size) = self.terminal.size() {
             self.alt_saved_viewport = Some(self.terminal.viewport_area);
+            self.alt_saved_history_rows = self.terminal.visible_history_rows();
             self.terminal.resize(size)?;
             self.terminal.set_viewport_area(ratatui::layout::Rect::new(
                 /*x*/ 0,
@@ -1134,6 +1324,8 @@ impl Tui {
         self.terminal.invalidate_cursor_state();
         if let Some(saved) = self.alt_saved_viewport.take() {
             self.terminal.set_viewport_area(saved);
+            self.terminal
+                .restore_visible_history_rows(self.alt_saved_history_rows);
         }
         // The restored main screen does not contain the alternate screen's diff baseline.
         self.terminal.invalidate_viewport();
@@ -1179,6 +1371,18 @@ impl Tui {
         self.pending_history_lines.clear();
     }
 
+    /// A visible-only repaint cannot regenerate older rows in scrollback. Commit
+    /// legitimate queued output first, instead of dropping it as a full replay does.
+    pub(crate) fn flush_history_before_visible_reflow(&mut self) -> std::io::Result<()> {
+        let size = self.terminal.last_known_screen_size;
+        Self::flush_pending_history_lines(
+            &mut self.terminal,
+            &mut self.pending_history_lines,
+            self.scrollback,
+            size,
+        )
+    }
+
     pub(crate) fn clear_for_thread_switch(&mut self) -> Result<()> {
         self.clear_thread_switch_on_draw = false;
         if self.is_alt_screen_active() {
@@ -1187,12 +1391,7 @@ impl Tui {
         if self.is_owned_screen() {
             self.terminal.clear()?;
         } else {
-            self.terminal.clear_scrollback_and_visible_screen_ansi()?;
-            let mut area = self.terminal.viewport_area;
-            if area.y > 0 {
-                area.y = 0;
-                self.terminal.set_viewport_area(area);
-            }
+            self.terminal.clear_owned_visible_region()?;
         }
         Ok(())
     }
@@ -1291,7 +1490,8 @@ impl Tui {
 
         // Precompute any viewport updates that need a cursor-position query before entering
         // the synchronized update, to avoid racing with the event reader.
-        let mut pending_viewport_area = self.pending_viewport_area(screen_size)?;
+        let mut pending_viewport_area =
+            self.pending_viewport_area(screen_size, /*include_unmoved*/ false)?;
 
         ensure_virtual_terminal_processing()?;
 
@@ -1428,15 +1628,27 @@ impl Tui {
 
     /// Draw a frame using the resize-reflow viewport and history insertion rules.
     ///
-    /// This is the feature-gated counterpart to `draw`. It intentionally skips
-    /// `pending_viewport_area`, whose cursor-position heuristic is part of the legacy path, and
-    /// instead lets transcript reflow rebuild scrollback before the frame is rendered.
+    /// Native visible/append modes follow the physical inline viewport, so the
+    /// live UI stays intact while source reflow is debounced or disabled. Explicit
+    /// full replay and alternate-screen layouts keep the source-replay geometry.
     pub fn draw_with_resize_reflow(
         &mut self,
         height: u16,
         screen_size: Size,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> Result<()> {
+        let inline_native = !self.owned_screen
+            && !self.is_alt_screen_active()
+            && crate::native_scrollback::reflow_mode()
+                != crate::native_scrollback::ReflowMode::Replay;
+        // Query outside the synchronized update, just as the legacy inline path
+        // does. Terminal.app moves existing rows when shrinking the window;
+        // clearing from the pre-resize viewport leaves old footers behind.
+        let mut relocated_area = if inline_native {
+            self.pending_viewport_area(screen_size, /*include_unmoved*/ true)?
+        } else {
+            None
+        };
         // If we are resuming from ^Z, we need to prepare the resume action now so we can apply it
         // in the synchronized update.
         #[cfg(unix)]
@@ -1460,18 +1672,29 @@ impl Tui {
 
             if self.clear_thread_switch_on_draw {
                 self.clear_for_thread_switch()?;
+                relocated_area = None;
             }
             if self.owned_screen && !self.is_alt_screen_active() {
                 self.enter_alt_screen()?;
             }
 
             let terminal = &mut self.terminal;
-            let needs_full_repaint = Self::update_inline_viewport_for_resize_reflow(
-                terminal,
-                height,
-                screen_size,
-                self.scrollback,
-            )?;
+            let needs_full_repaint = if inline_native {
+                update_append_viewport(
+                    terminal,
+                    height,
+                    screen_size,
+                    relocated_area.take(),
+                    self.scrollback,
+                )?
+            } else {
+                Self::update_inline_viewport_for_resize_reflow(
+                    terminal,
+                    height,
+                    screen_size,
+                    self.scrollback,
+                )?
+            };
             // A zero- or one-row history region cannot isolate raw history writes from the
             // viewport, so replayed rows can leave stale cells inside the composer.
             let history_can_overlap_viewport =
@@ -1508,7 +1731,11 @@ impl Tui {
         Ok(())
     }
 
-    fn pending_viewport_area(&mut self, screen_size: Size) -> Result<Option<Rect>> {
+    fn pending_viewport_area(
+        &mut self,
+        screen_size: Size,
+        include_unmoved: bool,
+    ) -> Result<Option<Rect>> {
         let terminal = &mut self.terminal;
         let last_known_screen_size = terminal.last_known_screen_size;
         if screen_size != last_known_screen_size
@@ -1518,7 +1745,9 @@ impl Tui {
             // If we resized AND the cursor moved, we adjust the viewport area to keep the
             // cursor in the same position. This is a heuristic that seems to work well
             // at least in iTerm2.
-            if cursor_pos.y != last_known_cursor_pos.y {
+            // Native inline layout must distinguish an unchanged successful CPR
+            // from an unavailable CPR before applying its geometry fallback.
+            if include_unmoved || cursor_pos.y != last_known_cursor_pos.y {
                 let offset = Offset {
                     x: 0,
                     y: cursor_pos.y as i32 - last_known_cursor_pos.y as i32,

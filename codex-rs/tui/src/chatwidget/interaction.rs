@@ -82,6 +82,18 @@ impl ChatWidget {
         key_event: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
+        // Keep typed drafts and modal shortcuts intact; this control never submits text.
+        if self.usage_limit_waiting
+            && !self.blocks_direct_input
+            && !self.external_writer_view
+            && self.bottom_pane.no_modal_or_popup_active()
+            && self.bottom_pane.composer_is_empty()
+            && self.composer_text_with_pending().is_empty()
+            && crate::key_hint::plain(KeyCode::Char('c')).is_press(key_event)
+        {
+            self.submit_op(AppCommand::RetryUsageLimit);
+            return KeyEventAction::None;
+        }
         if self.handle_startup_submission_key(key_event) {
             return KeyEventAction::None;
         }

@@ -55,6 +55,12 @@ impl Handler {
         let default_timeout_ms = turn.config.multi_agent_v2.default_wait_timeout_ms;
         let requested_timeout_ms = args.timeout_ms;
         let timeout_ms = match requested_timeout_ms {
+            Some(-1) => -1,
+            Some(ms) if ms < -1 => {
+                return Err(FunctionCallError::RespondToModel(
+                    "timeout_ms must be -1 or nonnegative".into(),
+                ));
+            }
             Some(ms) if ms > max_timeout_ms => {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "timeout_ms must be at most {max_timeout_ms}"
@@ -92,8 +98,19 @@ impl Handler {
             .await;
 
         let wait_started = Instant::now();
-        let deadline = wait_started + Duration::from_millis(timeout_ms as u64);
-        let outcome = wait_for_activity(&mut activity_rx, pending_activity, deadline).await;
+        let outcome = if timeout_ms == -1 {
+            if pending_activity.is_none() && activity_rx.changed().await.is_err() {
+                WaitOutcome::TimedOut
+            } else {
+                match pending_activity.unwrap_or_else(|| *activity_rx.borrow_and_update()) {
+                    InputQueueActivity::Mailbox => WaitOutcome::MailboxActivity,
+                    InputQueueActivity::Steer => WaitOutcome::Steered,
+                }
+            }
+        } else {
+            let deadline = wait_started + Duration::from_millis(timeout_ms as u64);
+            wait_for_activity(&mut activity_rx, pending_activity, deadline).await
+        };
         // A completed wait may wake for a message, user input, or its timeout.
         // Dropped waits do not have an observed outcome and are not included.
         turn.session_telemetry.record_duration(

@@ -372,6 +372,9 @@ impl ChatWidget {
             {
                 self.available_rate_limit_reset_credits = None;
                 self.replace_rate_limit_reset_popup(Self::rate_limit_reset_success_loading_params());
+                if self.usage_limit_waiting {
+                    self.submit_op(crate::app_command::AppCommand::RetryUsageLimit);
+                }
                 true
             }
             Ok(response) => {

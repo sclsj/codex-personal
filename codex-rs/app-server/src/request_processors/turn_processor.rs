@@ -266,6 +266,33 @@ impl TurnRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn retry_usage_limit(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: codex_app_server_protocol::TurnRetryUsageLimitParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        self.ensure_direct_input_allowed(request_id, thread.as_ref())
+            .await?;
+        let (reply, outcome) = oneshot::channel();
+        self.submit_core_op(
+            request_id,
+            &thread,
+            Op::RetryUsageLimit {
+                turn_id: params.turn_id,
+                reply,
+            },
+        )
+        .await
+        .map_err(|err| internal_error(format!("failed to retry usage limit: {err}")))?;
+        let retried = outcome
+            .await
+            .map_err(|_| internal_error("usage-limit retry ended before replying"))?;
+        Ok(Some(
+            codex_app_server_protocol::TurnRetryUsageLimitResponse { retried }.into(),
+        ))
+    }
+
     pub(crate) async fn turn_interrupt(
         &self,
         request_id: &ConnectionRequestId,

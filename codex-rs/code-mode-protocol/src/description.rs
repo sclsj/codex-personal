@@ -606,6 +606,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_exec_source_accepts_thirty_minute_wait() {
+        assert_eq!(
+            parse_exec_source("// @exec: {\"yield_time_ms\": 1800000}\ntext('hi')").unwrap(),
+            ParsedExecSource {
+                code: "text('hi')".to_string(),
+                yield_time_ms: Some(1_800_000),
+                max_output_tokens: None,
+            }
+        );
+    }
+
+    #[test]
     fn normalize_identifier_rewrites_invalid_characters() {
         assert_eq!(
             "mcp__ologs__get_profile",

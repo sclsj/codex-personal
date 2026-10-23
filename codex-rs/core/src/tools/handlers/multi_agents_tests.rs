@@ -2967,8 +2967,10 @@ async fn wait_agent_rejects_empty_targets() {
     );
 }
 
+#[test_case::test_case(10_000; "finite")]
+#[test_case::test_case(-1; "indefinite")]
 #[tokio::test]
-async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
+async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument(timeout_ms: i64) {
     let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
     let root = manager
@@ -3021,7 +3023,7 @@ async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
                     session,
                     turn,
                     "wait_agent",
-                    function_payload(json!({"timeout_ms": 10_000})),
+                    function_payload(json!({"timeout_ms": timeout_ms})),
                 ))
                 .await
         }
@@ -3418,8 +3420,10 @@ async fn wait_agent_clamps_short_timeouts_to_minimum() {
         .expect("shutdown should submit");
 }
 
+#[test_case::test_case(10_000; "finite")]
+#[test_case::test_case(-1; "indefinite")]
 #[tokio::test]
-async fn wait_agent_returns_final_status_without_timeout() {
+async fn wait_agent_returns_final_status_without_timeout(timeout_ms: i64) {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
     set_agent_control(&mut session, manager.agent_control());
@@ -3446,7 +3450,7 @@ async fn wait_agent_returns_final_status_without_timeout() {
         "wait_agent",
         function_payload(json!({
             "targets": [agent_id.to_string()],
-            "timeout_ms": 10_000
+            "timeout_ms": timeout_ms
         })),
     );
     let output = WaitAgentHandler::default()

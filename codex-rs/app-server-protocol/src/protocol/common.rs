@@ -1077,6 +1077,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnInterruptResponse,
     },
+    TurnRetryUsageLimit => "turn/retryUsageLimit" {
+        params: v2::TurnRetryUsageLimitParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::TurnRetryUsageLimitResponse,
+    },
     #[experimental("thread/realtime/start")]
     ThreadRealtimeStart => "thread/realtime/start" {
         params: v2::ThreadRealtimeStartParams,

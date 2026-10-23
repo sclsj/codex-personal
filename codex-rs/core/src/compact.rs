@@ -282,6 +282,7 @@ async fn run_compact_task_inner_impl(
 
     let max_retries = turn_context.provider.info().stream_max_retries();
     let mut retries = 0;
+    let mut usage_limit_reset_at = None;
     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
     // request tracking) survives retries within this compact turn.
     let mut client_session = sess.services.model_client.new_session();
@@ -357,6 +358,10 @@ async fn run_compact_task_inner_impl(
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
+            }
+            Err(e) if crate::usage_limit_wait::should_wait(&e, &turn_context) => {
+                crate::usage_limit_wait::wait(&mut usage_limit_reset_at, e, &sess, &turn_context)
+                    .await?;
             }
             Err(e) => {
                 if retries < max_retries {

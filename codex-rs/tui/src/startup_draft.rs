@@ -128,7 +128,9 @@ impl StartupDraft {
         session_action: StartupDraftSessionAction,
         screen: StartupScreen,
     ) -> io::Result<Self> {
-        initialized_terminal.terminal.clear()?;
+        if screen.transcript_mode.is_owned() {
+            initialized_terminal.terminal.clear()?;
+        }
 
         let mut tui = Tui::new(
             initialized_terminal.terminal,

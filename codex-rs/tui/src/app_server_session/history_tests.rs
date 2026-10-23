@@ -92,3 +92,23 @@ async fn owned_initial_history_stops_after_viewport_or_scan_budget() {
         );
     }
 }
+
+#[tokio::test]
+async fn unlimited_native_initial_history_has_no_row_or_item_scan_cap() {
+    let codex_home = tempfile::tempdir().expect("temporary codex home");
+    let mut config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .build()
+        .await
+        .expect("config");
+    config.tui_fullscreen_transcript = false;
+    config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Disabled;
+    let settings = LocalSettings::from(&config);
+    let budget = HistoryLoadBudget::new(
+        HistoryHydrationScope::Initial,
+        Some(&config),
+        Some(&settings),
+        24,
+    );
+    assert_eq!(budget.next_page_size(1_000_000, 1_000_000), Some(100));
+}

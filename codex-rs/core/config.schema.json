@@ -6963,7 +6963,7 @@
       "description": "Optional policy instructions for the guardian auto-reviewer."
     },
     "background_terminal_max_timeout": {
-      "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `300000` (5 minutes).",
+      "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `3600000` (1 hour). Empty writes also accept `yield_time_ms = -1` to wait until process exit without a timeout.",
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"
