@@ -1,5 +1,13 @@
 # Personal Codex CLI
 
+## Quota wait display and subagent navigation — 2026-10-27
+
+The source now replaces the working animation with a static yellow `Paused — waiting for usage reset` status while a turn is quota-blocked. The working clock freezes, the row explains automatic recovery and the `c`/Right Arrow controls, and normal status returns on retry. Approval dialogs and quota waits have independent pause state, so closing one cannot restart the other. Quota waits are also excluded from the compaction clock, and the observed waiting state is restored when switching between loaded threads.
+
+With an empty composer and no popup or transcript overlay, plain Right Arrow opens the same Subagents menu as `/subagents`. Drafts retain normal cursor movement. The menu keeps its existing stable order and marks each row with a visible badge: bold green `Running`, bold yellow `Waiting for reset`, or dimmed `Idle`/`Closed`. Search includes these labels. Live start, completion, quota, and close events refresh an open picker while retaining the selected thread.
+
+Added regression tests and expected snapshots cover the paused banner, frozen and overlapping pause clocks, narrow status rows, Right Arrow versus draft editing, status badges, and live picker updates. The earlier no-compilation instruction remains in force: these tests have not been run, no build or installation was performed, and validation is limited to Rust parser/format checks and Git whitespace checks.
+
 ## Quota recovery source patch — 2026-10-23
 
 The pre-patch custom source and existing fixtures are saved in Git commit `583aa3b` on `auto-resume-usage-limit-0.163`. This checkout was already a Git worktree; its local changes had previously been uncommitted. The baseline also preserves the existing pending `.snap.new` files without accepting those snapshots.

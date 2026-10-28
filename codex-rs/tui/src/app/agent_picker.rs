@@ -18,6 +18,14 @@ const AGENT_PICKER_PAGE_SIZE: u32 = 100;
 const AGENT_PICKER_MAX_THREADS: usize = 1_000;
 
 impl App {
+    pub(super) fn subagent_menu_key_available(&self, key_event: KeyEvent) -> bool {
+        self.overlay.is_none()
+            && self.chat_widget.no_modal_or_popup_active()
+            && self.chat_widget.composer_is_empty()
+            && self.chat_widget.composer_text_with_pending().is_empty()
+            && crate::key_hint::plain(KeyCode::Right).is_press(key_event)
+    }
+
     pub(super) fn refresh_agent_picker_threads(
         &mut self,
         app_server: &AppServerSession,
@@ -235,7 +243,7 @@ impl App {
         }
     }
 
-    fn selected_agent_picker_thread_id(&self) -> Option<ThreadId> {
+    pub(super) fn selected_agent_picker_thread_id(&self) -> Option<ThreadId> {
         let selected = self
             .chat_widget
             .selected_index_for_present_view(AGENT_PICKER_VIEW_ID)?;
@@ -245,7 +253,7 @@ impl App {
             .map(|(thread_id, _)| *thread_id)
     }
 
-    fn replace_agent_picker_view(&mut self, selected_thread_id: Option<ThreadId>) {
+    pub(super) fn replace_agent_picker_view(&mut self, selected_thread_id: Option<ThreadId>) {
         let selected = selected_thread_id.and_then(|selected_thread_id| {
             self.agent_navigation
                 .visible_threads()

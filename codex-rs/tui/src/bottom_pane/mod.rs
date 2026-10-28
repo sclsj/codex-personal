@@ -706,6 +706,15 @@ impl BottomPane {
         self.status_timer.reset(elapsed);
     }
 
+    pub(crate) fn set_usage_limit_waiting(&mut self, waiting: bool) {
+        self.status_timer
+            .set_usage_limit_waiting(waiting, Instant::now());
+        if waiting {
+            self.ensure_status_indicator();
+        }
+        self.request_redraw();
+    }
+
     pub(crate) fn set_status_timer_origin(&mut self, started_at: Option<Instant>) {
         self.status_timer.display_started_at = started_at;
         self.request_redraw();

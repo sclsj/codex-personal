@@ -12,6 +12,7 @@ use super::*;
 use crate::app_server_session::source_agent_path;
 use crate::app_server_session::thread_blocks_direct_input;
 use crate::chatwidget::ThreadInputStateRestoreMode;
+use crate::multi_agents::AgentPickerStatus;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
@@ -197,16 +198,30 @@ impl App {
                         )
                     });
                 let uuid = thread_id.to_string();
+                let waiting = self
+                    .thread_event_channels
+                    .get(&thread_id)
+                    .and_then(|channel| channel.store.try_lock().ok())
+                    .is_some_and(|store| store.usage_limit_waiting);
+                let status = if entry.is_closed {
+                    AgentPickerStatus::Closed
+                } else if waiting {
+                    AgentPickerStatus::WaitingForReset
+                } else if entry.is_running {
+                    AgentPickerStatus::Running
+                } else {
+                    AgentPickerStatus::Idle
+                };
                 SelectionItem {
                     name: name.clone(),
-                    name_prefix_spans: agent_picker_status_dot_spans(entry.is_closed),
+                    name_prefix_spans: agent_picker_status_spans(status),
                     description: Some(uuid.clone()),
                     is_current: self.active_thread_id == Some(thread_id),
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(id));
                     })],
                     dismiss_on_select: true,
-                    search_value: Some(format!("{name} {uuid}")),
+                    search_value: Some(format!("{name} {uuid} {}", status.label())),
                     ..Default::default()
                 }
             })

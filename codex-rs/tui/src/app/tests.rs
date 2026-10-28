@@ -67,6 +67,8 @@ mod projectless_tests;
 mod unavailable_commands;
 #[path = "tests/usage_limit_retry_tests.rs"]
 mod usage_limit_retry_tests;
+#[path = "tests/usage_limit_ui_tests.rs"]
+mod usage_limit_ui_tests;
 
 #[path = "tests/history_hydration_tests.rs"]
 mod history_hydration_tests;

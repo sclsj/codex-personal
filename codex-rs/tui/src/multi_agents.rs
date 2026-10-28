@@ -73,13 +73,32 @@ pub(crate) struct SpawnRequestSummary {
     pub(crate) reasoning_effort: ReasoningEffortConfig,
 }
 
-pub(crate) fn agent_picker_status_dot_spans(is_closed: bool) -> Vec<Span<'static>> {
-    let dot = if is_closed {
-        "•".into()
-    } else {
-        "•".green()
-    };
-    vec![dot, " ".into()]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentPickerStatus {
+    Running,
+    WaitingForReset,
+    Idle,
+    Closed,
+}
+
+impl AgentPickerStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::WaitingForReset => "Waiting for reset",
+            Self::Idle => "Idle",
+            Self::Closed => "Closed",
+        }
+    }
+}
+
+pub(crate) fn agent_picker_status_spans(status: AgentPickerStatus) -> Vec<Span<'static>> {
+    let label = format!("[{}] ", status.label());
+    vec![match status {
+        AgentPickerStatus::Running => label.green().bold(),
+        AgentPickerStatus::WaitingForReset => label.yellow().bold(),
+        AgentPickerStatus::Idle | AgentPickerStatus::Closed => label.dim(),
+    }]
 }
 
 pub(crate) fn format_agent_picker_item_name(

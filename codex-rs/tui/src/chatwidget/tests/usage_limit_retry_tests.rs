@@ -9,6 +9,10 @@ async fn c_retries_a_waiting_turn_without_submitting_text_and_preserves_drafts()
         "You've hit your usage limit. Try again at 12:29 AM.\n{}",
         codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT
     ));
+    let paused = chat.bottom_pane.status_elapsed().unwrap();
+    chat.bottom_pane.hide_status_indicator();
+    chat.set_usage_limit_waiting(true);
+    assert_eq!(chat.bottom_pane.status_elapsed(), Some(paused));
     let warning = drain_insert_history_transcript(&mut events);
     insta::assert_snapshot!(
         "usage_limit_wait_warning",

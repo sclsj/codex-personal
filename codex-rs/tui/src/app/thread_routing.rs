@@ -1189,6 +1189,23 @@ impl App {
         thread_id: ThreadId,
         notification: ServerNotification,
     ) -> Result<()> {
+        let refresh_picker_status = match &notification {
+            ServerNotification::TurnStarted(_)
+            | ServerNotification::TurnCompleted(_)
+            | ServerNotification::ThreadClosed(_) => true,
+            ServerNotification::Warning(warning) => {
+                warning
+                    .message
+                    .ends_with(codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT)
+                    || warning.message == codex_protocol::protocol::USAGE_LIMIT_RETRY_NOTICE
+            }
+            _ => false,
+        };
+        let selected_picker_thread = if refresh_picker_status {
+            self.selected_agent_picker_thread_id()
+        } else {
+            None
+        };
         self.deliver_background_voice_notification(thread_id, &notification);
         if self.abandoned_side_threads.contains(&thread_id) {
             return Ok(());
@@ -1338,6 +1355,9 @@ impl App {
             self.mark_agent_picker_thread_closed(thread_id);
         } else if turn_stopped {
             self.agent_navigation.mark_stopped(thread_id);
+        }
+        if refresh_picker_status {
+            self.replace_agent_picker_view(selected_picker_thread);
         }
 
         // Settings snapshots do not belong in the transcript queue: apply them in receive order.
@@ -1652,6 +1672,7 @@ impl App {
         );
         self.restore_voice_owner_after_replay();
         let pending = std::mem::take(&mut self.pending_primary_events);
+        self.restore_usage_limit_wait_state();
         for pending_event in pending {
             match pending_event {
                 ThreadBufferedEvent::Notification(notification) => {
@@ -1991,6 +2012,7 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
+        self.restore_usage_limit_wait_state();
         self.chat_widget
             .set_queue_autosend_suppressed(/*suppressed*/ false);
         self.chat_widget

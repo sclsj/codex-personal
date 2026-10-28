@@ -227,10 +227,15 @@ impl StatusIndicator<'_> {
     fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let row = self.row;
         let now = Instant::now();
-        let elapsed_duration = self.timer.display_started_at.map_or_else(
-            || self.timer.elapsed_at(now),
-            |started_at| now.saturating_duration_since(started_at),
-        );
+        let waiting = self.timer.usage_limit_waiting();
+        let elapsed_duration = if waiting {
+            self.timer.elapsed_at(now)
+        } else {
+            self.timer.display_started_at.map_or_else(
+                || self.timer.elapsed_at(now),
+                |started_at| now.saturating_duration_since(started_at),
+            )
+        };
         let pretty_elapsed = fmt_elapsed_compact(elapsed_duration.as_secs());
         let progress =
             MotionMode::from_animations_enabled(row.animations_enabled && row.effects.progress);
@@ -238,19 +243,23 @@ impl StatusIndicator<'_> {
             MotionMode::from_animations_enabled(row.animations_enabled && row.effects.shimmer);
 
         let mut spans = Vec::with_capacity(5);
-        if let Some(indicator) = activity_indicator(
-            Some(self.timer.last_resume_at),
-            progress,
-            ReducedMotionIndicator::Hidden,
-        ) {
-            spans.push(indicator);
-            spans.push(" ".into());
+        if waiting {
+            spans.push("Paused — waiting for usage reset".yellow().bold());
+        } else {
+            if let Some(indicator) = activity_indicator(
+                Some(self.timer.last_resume_at),
+                progress,
+                ReducedMotionIndicator::Hidden,
+            ) {
+                spans.push(indicator);
+                spans.push(" ".into());
+            }
+            spans.extend(summary_shimmer(
+                &row.header,
+                now.saturating_duration_since(row.header_started_at),
+                shimmer,
+            ));
         }
-        spans.extend(summary_shimmer(
-            &row.header,
-            now.saturating_duration_since(row.header_started_at),
-            shimmer,
-        ));
         if !spans.is_empty() {
             spans.push(" ".into());
         }
@@ -290,7 +299,24 @@ impl StatusIndicator<'_> {
             usize::from(width),
         ));
         lines.extend(hook_overflow);
-        lines.extend(row.wrapped_details_lines(width));
+        if waiting {
+            if width > 2 {
+                lines.extend(
+                    word_wrap_lines(
+                        [Line::from(
+                            "Resumes automatically · c retry · → subagents".dim(),
+                        )],
+                        RtOptions::new(usize::from(width))
+                            .initial_indent(Line::from("  "))
+                            .subsequent_indent(Line::from("  ")),
+                    )
+                    .into_iter()
+                    .map(|line| truncate_line_with_ellipsis_if_overflow(line, usize::from(width))),
+                );
+            }
+        } else {
+            lines.extend(row.wrapped_details_lines(width));
+        }
         lines
     }
 }
@@ -304,7 +330,9 @@ impl Renderable for StatusIndicator<'_> {
         if area.is_empty() {
             return;
         }
-        if self.row.animations_enabled || self.timer.display_started_at.is_some() {
+        if !self.timer.usage_limit_waiting()
+            && (self.row.animations_enabled || self.timer.display_started_at.is_some())
+        {
             let interval_ms = if self.row.animations_enabled
                 && (self.row.effects.progress || self.row.effects.shimmer)
             {
@@ -319,6 +347,10 @@ impl Renderable for StatusIndicator<'_> {
         Paragraph::new(Text::from(self.lines(area.width))).render(area, buf);
     }
 }
+
+#[cfg(test)]
+#[path = "status_indicator_widget/usage_limit_tests.rs"]
+mod usage_limit_tests;
 
 #[cfg(test)]
 mod tests {
