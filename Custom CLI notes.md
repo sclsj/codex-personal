@@ -1,5 +1,13 @@
 # Personal Codex CLI
 
+## Fork the conversation before an active prompt
+
+While a regular turn is running or waiting for quota, `/fork` and `/fork <name>` now create a fork ending immediately before that turn's opening user prompt. The command captures both the source thread and turn IDs when invoked, then sends the existing `beforeTurnId` boundary to the app server. The current prompt, partial answer, tool activity, and other items in that round are excluded even if the source finishes before the fork RPC is handled. A request captured for another thread is rejected rather than applied to the newly displayed conversation.
+
+An active-task fork uses the current checkout and defers inherited goal continuation until the next user turn. The source task and its agent subscriptions stay attached and receive no interrupt, replacement prompt, or automatic retry. Idle `/fork` retains its existing checkout picker and latest-history behavior. Review-mode and not-yet-acknowledged prompt submission remain guarded.
+
+Regression tests cover command dispatch while quota-paused, named forks, stable boundary capture after completion, exclusion of the current prompt/output, source and child subscription preservation, and source-thread mismatch rejection. As with the preceding patches, no compilation or installation was performed; Rust tests are added but unrun.
+
 ## Quota wait display and subagent navigation — 2026-10-27
 
 The source now replaces the working animation with a static yellow `Paused — waiting for usage reset` status while a turn is quota-blocked. The working clock freezes, the row explains automatic recovery and the `c`/Right Arrow controls, and normal status returns on retry. Approval dialogs and quota waits have independent pause state, so closing one cannot restart the other. Quota waits are also excluded from the compaction clock, and the observed waiting state is restored when switching between loaded threads.

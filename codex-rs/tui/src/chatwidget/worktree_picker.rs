@@ -13,6 +13,28 @@ use crate::worktree_browser::Request;
 const BROWSER_VIEW_ID: &str = "managed-worktrees";
 
 impl ChatWidget {
+    pub(super) fn request_session_fork(&mut self, name: Option<String>) {
+        if self.turn_lifecycle.agent_turn_running {
+            let (Some(thread_id), Some(turn_id)) =
+                (self.thread_id, self.turn_lifecycle.last_turn_id.clone())
+            else {
+                self.add_error_message(
+                    "Wait for the current turn to be identified before forking.".to_string(),
+                );
+                return;
+            };
+            self.fork_in_progress = true;
+            self.app_event_tx
+                .send(AppEvent::ForkCurrentSessionBeforeTurn {
+                    thread_id,
+                    turn_id,
+                    name,
+                });
+        } else {
+            self.show_session_checkout_picker(ManagedWorktreeMode::Fork, name);
+        }
+    }
+
     pub(super) fn managed_worktree_available(&self) -> bool {
         self.config.features.enabled(Feature::Worktrees)
             && self.local_worktree_operations

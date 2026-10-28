@@ -244,7 +244,6 @@ impl SlashCommand {
         match self {
             SlashCommand::New
             | SlashCommand::Delete
-            | SlashCommand::Fork
             | SlashCommand::Worktree
             | SlashCommand::Init
             | SlashCommand::Compact
@@ -265,6 +264,7 @@ impl SlashCommand {
             | SlashCommand::MemoryDrop
             | SlashCommand::MemoryUpdate => false,
             SlashCommand::Diff
+            | SlashCommand::Fork
             | SlashCommand::Archive
             | SlashCommand::Resume
             | SlashCommand::Model

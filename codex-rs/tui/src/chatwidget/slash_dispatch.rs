@@ -149,6 +149,8 @@ impl ChatWidget {
                 && (self.input_queue.user_turn_pending_start
                     || self.turn_lifecycle.agent_turn_running))
             || (cmd == SlashCommand::Export && self.input_queue.suppress_queue_autosend)
+            || (cmd == SlashCommand::Fork
+                && (self.review.is_review_mode || self.input_queue.user_turn_pending_start))
             || (cmd == SlashCommand::Review
                 && source == SlashCommandDispatchSource::Live
                 && (self.is_user_turn_pending_or_running()
@@ -310,7 +312,7 @@ impl ChatWidget {
                 self.app_event_tx.send(AppEvent::OpenResumePicker);
             }
             SlashCommand::Fork => {
-                self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
+                self.request_session_fork(/*name*/ None);
             }
             SlashCommand::Worktree => {
                 self.show_managed_worktree_picker();
@@ -915,10 +917,7 @@ impl ChatWidget {
                 });
             }
             SlashCommand::Fork if !trimmed.is_empty() => {
-                self.show_session_checkout_picker(
-                    ManagedWorktreeMode::Fork,
-                    Some(trimmed.to_string()),
-                );
+                self.request_session_fork(Some(trimmed.to_string()));
             }
             SlashCommand::Plan if !trimmed.is_empty() => {
                 let plan_available = self.apply_plan_slash_command();

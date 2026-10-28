@@ -655,6 +655,13 @@ pub(crate) enum AppEvent {
         name: Option<String>,
     },
 
+    /// Fork the completed conversation before the named turn, keeping its source running.
+    ForkCurrentSessionBeforeTurn {
+        thread_id: ThreadId,
+        turn_id: String,
+        name: Option<String>,
+    },
+
     /// Revert before a selected prompt, retaining its identity across queued history pages.
     RevertSessionForPromptEdit {
         thread_id: ThreadId,

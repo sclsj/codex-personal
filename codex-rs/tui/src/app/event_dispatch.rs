@@ -45,6 +45,23 @@ impl App {
         } else {
             event
         };
+        let (event, fork_before_turn_id) = if let AppEvent::ForkCurrentSessionBeforeTurn {
+            thread_id,
+            turn_id,
+            name,
+        } = event
+        {
+            if self.chat_widget.thread_id() != Some(thread_id) {
+                self.chat_widget.fork_in_progress = false;
+                self.chat_widget.add_error_message(
+                    "The source conversation changed before the fork was created.".to_string(),
+                );
+                return Ok(AppRunControl::Continue);
+            }
+            (AppEvent::ForkCurrentSession { name }, Some(turn_id))
+        } else {
+            (event, None)
+        };
         // Release the shortcut's input guard even when a fork is rejected below.
         if matches!(event, AppEvent::ForkCurrentSession { .. }) {
             self.chat_widget.fork_in_progress = false;
@@ -596,13 +613,19 @@ impl App {
                     fork_config.model_reasoning_effort =
                         self.chat_widget.current_reasoning_effort();
                     let selected_profile = self.selected_server_profile(thread_id);
+                    let preserve_active_source = fork_before_turn_id.is_some();
+                    let goal_continuation = if preserve_active_source {
+                        ForkGoalContinuation::DeferUntilNextTurn
+                    } else {
+                        ForkGoalContinuation::StartIfIdle
+                    };
                     match app_server.fork_thread_at(
                         &self.local_settings,
                         fork_config,
                         thread_id,
                         /*last_turn_id*/ None,
-                        /*before_turn_id*/ None,
-                        ForkGoalContinuation::StartIfIdle,
+                        fork_before_turn_id,
+                        goal_continuation,
                         selected_profile.as_ref(),
                     ).await {
                         Ok(mut forked) => {
@@ -625,8 +648,9 @@ impl App {
                             } else {
                                 None
                             };
-                            if !app_server.uses_embedded_app_server() {
-                                // Daemon tasks can start while the fork RPC is pending.
+                            if preserve_active_source || !app_server.uses_embedded_app_server() {
+                                // Preserve source tasks and agent subscriptions while navigating
+                                // to the fork, including live forks on an embedded server.
                                 for id in self.thread_event_channels.keys().copied()
                                     .chain(self.agent_navigation.tracked_thread_ids())
                                     .filter(|id| !self.side_threads.contains_key(id))
@@ -2862,6 +2886,7 @@ impl App {
                 return control;
             }
             AppEvent::ForkAgentsOverviewThreadReady { .. } => unreachable!("normalized above"),
+            AppEvent::ForkCurrentSessionBeforeTurn { .. } => unreachable!("normalized above"),
             AppEvent::NewAgentsOverviewWorktree { cwd } => {
                 Box::pin(self.new_agents_overview_worktree(tui, app_server, cwd)).await;
             }

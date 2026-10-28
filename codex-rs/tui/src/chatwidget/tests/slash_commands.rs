@@ -3263,6 +3263,48 @@ async fn slash_pets_on_old_iterm2_shows_upgrade_warning() {
 }
 
 #[tokio::test]
+async fn active_slash_fork_captures_the_boundary_before_the_current_prompt() {
+    for command in ["/fork", "/fork Previous conversation"] {
+        let (mut chat, mut events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        let thread_id = ThreadId::new();
+        chat.thread_id = Some(thread_id);
+        handle_turn_started(&mut chat, "active-turn");
+        chat.on_warning(codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT);
+        while events.try_recv().is_ok() {}
+        chat.bottom_pane
+            .set_composer_text(command.into(), Vec::new(), Vec::new());
+        chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let request = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| {
+                if let AppEvent::ForkCurrentSessionBeforeTurn {
+                    thread_id,
+                    turn_id,
+                    name,
+                } = event
+                {
+                    Some((thread_id, turn_id, name))
+                } else {
+                    None
+                }
+            })
+            .expect("fork request while the task is active");
+        assert!(chat.turn_lifecycle.agent_turn_running);
+        assert!(chat.usage_limit_waiting);
+        assert!(ops.try_recv().is_err());
+        // Finishing the source after the command cannot change the captured boundary.
+        handle_turn_completed(&mut chat, "active-turn", /*duration_ms*/ None);
+        assert_eq!(
+            request,
+            (
+                thread_id,
+                "active-turn".to_string(),
+                (command != "/fork").then(|| "Previous conversation".to_string())
+            )
+        );
+    }
+}
+
+#[tokio::test]
 async fn slash_fork_requests_current_fork() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 

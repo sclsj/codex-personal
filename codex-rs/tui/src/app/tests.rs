@@ -10,6 +10,8 @@ mod math_interruption_tests;
 #[path = "tests/security_setup_tests.rs"]
 mod security_setup_tests;
 
+#[path = "tests/active_fork_tests.rs"]
+mod active_fork_tests;
 #[path = "tests/advanced_reasoning_tests.rs"]
 mod advanced_reasoning_tests;
 #[path = "tests/agents_navigation_tests.rs"]
