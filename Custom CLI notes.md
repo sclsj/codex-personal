@@ -1,5 +1,57 @@
 # Personal Codex CLI
 
+## Installation and remaining activation — 2026-10-29
+
+The verified build is installed as `Quota recovery and active fork package/`
+inside `/Users/jin/.codex/bin/Codex auto resume 0.163.0/`. The shared
+`codex-auto-resume` launcher now selects this package, including when called by
+the existing `codex-school` fish function. The installed CLI hash matches the
+release build below; all 39 helper/resource files match the previous package.
+Both launcher profiles pass `--version`, and the update commands' `--help`
+checks pass. The new package occupies about 347 MB.
+
+The personal managed server was updated and pinned using
+`app-server daemon update --from-cli --yes`, after Jin explicitly authorized
+updating the personal profile first. Its selected binary matches the release
+SHA-256, and its control socket reports running version 0.163.0. The installer
+requested shutdown of the old process, reached its 60-second grace deadline,
+and force-stopped it before starting the new process. Personal conversations
+were not automatically resumed or sent new prompts.
+
+Activation verification is still pending: the personal process launched from
+this execution environment fails `config/read` with `Failed to synchronize
+managed preferences`. The old personal process could read configuration before
+replacement, and the untouched school process still can. CLI smoke tests show
+the same failure before a model request. Explicit CF home/login-name variables
+did not resolve it. The execution environment cannot access the normal macOS
+launch context, and Computer Use service startup also failed. Jin was asked to
+run this from a normal Terminal so configuration loading can be verified:
+
+```sh
+env CODEX_AUTO_RESUME_HOME="$HOME/.codex" codex-auto-resume app-server daemon restart
+```
+
+The school daemon remains on its previous package and process (PID 5080 at the
+time of verification), with its loaded tasks preserved. Jin chose to wait for
+its active tasks to finish. Once the school main tasks and subagents are idle,
+close their old CLI windows normally and run in fish:
+
+```fish
+source ~/.config/fish/functions/codex-school.fish
+codex-school app-server daemon update --from-cli --yes
+```
+
+Then reopen the CLI and resume saved conversations. School automatic quota
+recovery is currently disabled (`features list` reports false); enabling that
+behavior also requires `codex-school features enable auto_resume_usage_limits`.
+Personal automatic quota recovery remains enabled. No profile configuration
+was changed during installation.
+
+The previous package is retained. Rollback launchers, previous daemon package
+selections/settings, installation logs, and sanitized before/after audits are
+saved in `Installation 2026-10-29/` inside the installed bundle. No backend
+activation job was scheduled; the school update remains a manual step.
+
 ## Build and focused validation — 2026-10-29
 
 The quota recovery, paused-status/subagent-navigation, and active-task fork
@@ -44,10 +96,10 @@ Core targets were `-p codex-core --lib -E 'test(usage_limit)'` and
 `-p codex-core --test usage_limit_resume`. The TUI log records the broader
 quota/status/picker/fork filter and the subsequent two-test fixture rerun.
 
-This build has not been installed or activated. Installed launchers, managed
-daemons, and profile settings are unchanged. The build cache and existing
+At the end of build validation, the build had not been installed or activated;
+subsequent installation status is recorded above. The build cache and existing
 executables have been retained; V8 was not rebuilt, and the matching installed
-0.163.0 code-mode helper is linked beside the new CLI for local checks.
+0.163.0 code-mode helper is linked beside the release CLI for local checks.
 
 ## Fork the conversation before an active prompt
 
@@ -77,7 +129,7 @@ With an empty composer, `c` in the main window also works when the supervisor is
 
 Regression coverage was added for the missing premium bucket, explicit exhausted premium buckets, unknown permissions, subtree retry with a grandchild and an unrelated waiting root, stale/completed main turns, preserved request input, and the main-window shortcut when only a child is blocked.
 
-At Jin's request, this patch was initially saved without compilation, Cargo tests, packaging, or installation. Subsequent build/test results are recorded above. The matching CLI and managed server package still need installation and activation before these source changes affect running sessions. The school profile's separate disabled `auto_resume_usage_limits` setting has not been changed.
+At Jin's request, this patch was initially saved without compilation, Cargo tests, packaging, or installation. Subsequent build/test results and per-profile installation status are recorded above. Running sessions need the updated frontend and backend for all changes to take effect. The school profile's separate disabled `auto_resume_usage_limits` setting has not been changed.
 
 Base: official `rust-v0.163.0` (commit `8308618`), with local changes on
 `auto-resume-usage-limit-0.163`. The earlier 0.159.2 checkout is unchanged.
