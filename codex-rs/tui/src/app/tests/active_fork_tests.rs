@@ -21,13 +21,16 @@ async fn active_fork_omits_the_current_prompt_and_keeps_the_source_attached() ->
             "Previous prompt",
             Some(app.config.model_provider_id.as_str()),
             /*git_info*/ None,
-        )?;
+        )
+        .expect("create source rollout");
         let path = rollout_path(home.path(), stamp, &source_id);
         let mut history = std::fs::read_to_string(&path)?;
         let mut records = vec![
             json!({"type":"response_item", "payload": {
                 "type":"message", "role":"assistant", "phase":"final_answer",
                 "content":[{"type":"output_text","text":"Previous answer"}]}}),
+            json!({"type":"event_msg", "payload": {
+                "type":"agent_message", "message":"Previous answer", "phase":"final_answer"}}),
             json!({"type":"event_msg", "payload": {
                 "type":"task_started", "turn_id":"active-turn"}}),
             json!({"type":"response_item", "payload": {
@@ -38,6 +41,8 @@ async fn active_fork_omits_the_current_prompt_and_keeps_the_source_attached() ->
             json!({"type":"response_item", "payload": {
                 "type":"message", "role":"assistant",
                 "content":[{"type":"output_text","text":"Exclude current output"}]}}),
+            json!({"type":"event_msg", "payload": {
+                "type":"agent_message", "message":"Exclude current output"}}),
         ];
         if source_finished {
             records.push(json!({"type":"event_msg", "payload": {

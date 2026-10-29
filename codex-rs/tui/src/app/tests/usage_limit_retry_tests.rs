@@ -106,5 +106,8 @@ async fn main_window_leaves_c_as_text_when_no_child_is_waiting() {
     );
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    // Flush the single-character paste buffer before reading the composer text.
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     assert_eq!(app.chat_widget.composer_text_with_pending(), "c");
 }

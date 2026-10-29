@@ -1,12 +1,61 @@
 # Personal Codex CLI
 
+## Build and focused validation — 2026-10-29
+
+The quota recovery, paused-status/subagent-navigation, and active-task fork
+patches compiled successfully with the pinned Rust 1.95.0 toolchain and the
+space-conscious release profile below. The executable is `Build/release/codex`
+and reports `codex-cli 0.163.0`. Its SHA-256 is
+`895b1a73a704564c648245465f9501b6401a814b527c5df90e6fe8cd74ddad6e`.
+
+Focused checks passed: five core quota unit tests, five mock-server quota
+integration tests, and 92 distinct TUI tests. These cover premium-bucket
+recovery, scheduled/manual/external retries with unchanged input, retrying only
+the loaded waiting subtree, paused clocks and banner, picker badges and live
+updates, Right Arrow navigation, ordinary `c` typing, and active forks before
+the current prompt, including the source-completion race and preserved source
+subscriptions. Both manually updated picker snapshots passed.
+
+The initial TUI selection ran 99 tests: 90 passed, two new fixture tests failed,
+and seven existing checks failed. The new fixtures were corrected to handle the
+rollout helper's error type, persist assistant replay events alongside model
+items, and flush the single-character paste buffer before asserting composer
+text. Both corrected tests then passed. No production code changes were needed
+during this validation.
+
+Six remaining TUI failures stop at `Failed to synchronize managed preferences`
+in the macOS loader: remote fork workspace roots, paginated fork hydration,
+legacy-history fork/start negotiation, CLI fork defaults, and fork-last config
+loading. The remaining status snapshot expects `v0.0.0`, while the build renders
+`v0.163.0`. The relevant macOS loader, status test, and expected snapshot are
+unchanged from the saved baseline. The mismatched snapshot was retained with the
+validation logs rather than accepted.
+
+CLI `--help` and `--version` passed. Direct-exec and code-mode CLI smoke tests
+both stop at the same managed-preference synchronization step before contacting
+the local mock model. The previous installed CLI reproduces that failure in
+this execution environment. The full upstream suite and a live account reset
+were not exercised.
+
+Logs and the checksum are retained under `Build/Validation 2026-10-28` (the date
+this run started). Tests used `just test --locked --cargo-profile release`,
+`--retries 0`, and four test threads, with the same build environment as the CLI.
+Core targets were `-p codex-core --lib -E 'test(usage_limit)'` and
+`-p codex-core --test usage_limit_resume`. The TUI log records the broader
+quota/status/picker/fork filter and the subsequent two-test fixture rerun.
+
+This build has not been installed or activated. Installed launchers, managed
+daemons, and profile settings are unchanged. The build cache and existing
+executables have been retained; V8 was not rebuilt, and the matching installed
+0.163.0 code-mode helper is linked beside the new CLI for local checks.
+
 ## Fork the conversation before an active prompt
 
 While a regular turn is running or waiting for quota, `/fork` and `/fork <name>` now create a fork ending immediately before that turn's opening user prompt. The command captures both the source thread and turn IDs when invoked, then sends the existing `beforeTurnId` boundary to the app server. The current prompt, partial answer, tool activity, and other items in that round are excluded even if the source finishes before the fork RPC is handled. A request captured for another thread is rejected rather than applied to the newly displayed conversation.
 
 An active-task fork uses the current checkout and defers inherited goal continuation until the next user turn. The source task and its agent subscriptions stay attached and receive no interrupt, replacement prompt, or automatic retry. Idle `/fork` retains its existing checkout picker and latest-history behavior. Review-mode and not-yet-acknowledged prompt submission remain guarded.
 
-Regression tests cover command dispatch while quota-paused, named forks, stable boundary capture after completion, exclusion of the current prompt/output, source and child subscription preservation, and source-thread mismatch rejection. As with the preceding patches, no compilation or installation was performed; Rust tests are added but unrun.
+Regression tests cover command dispatch while quota-paused, named forks, stable boundary capture after completion, exclusion of the current prompt/output, source and child subscription preservation, and source-thread mismatch rejection. This patch was initially saved without compilation or installation; subsequent build/test results are recorded above.
 
 ## Quota wait display and subagent navigation — 2026-10-27
 
@@ -14,7 +63,7 @@ The source now replaces the working animation with a static yellow `Paused — w
 
 With an empty composer and no popup or transcript overlay, plain Right Arrow opens the same Subagents menu as `/subagents`. Drafts retain normal cursor movement. The menu keeps its existing stable order and marks each row with a visible badge: bold green `Running`, bold yellow `Waiting for reset`, or dimmed `Idle`/`Closed`. Search includes these labels. Live start, completion, quota, and close events refresh an open picker while retaining the selected thread.
 
-Added regression tests and expected snapshots cover the paused banner, frozen and overlapping pause clocks, narrow status rows, Right Arrow versus draft editing, status badges, and live picker updates. The earlier no-compilation instruction remains in force: these tests have not been run, no build or installation was performed, and validation is limited to Rust parser/format checks and Git whitespace checks.
+Added regression tests and expected snapshots cover the paused banner, frozen and overlapping pause clocks, narrow status rows, Right Arrow versus draft editing, status badges, and live picker updates. Initial validation followed the earlier no-compilation instruction and was limited to Rust parser/format checks and Git whitespace checks. Subsequent build/test results are recorded above.
 
 ## Quota recovery source patch — 2026-10-23
 
@@ -28,7 +77,7 @@ With an empty composer, `c` in the main window also works when the supervisor is
 
 Regression coverage was added for the missing premium bucket, explicit exhausted premium buckets, unknown permissions, subtree retry with a grandchild and an unrelated waiting root, stale/completed main turns, preserved request input, and the main-window shortcut when only a child is blocked.
 
-At Jin's request, this patch has not been compiled, tested with Cargo, packaged, or installed. Validation is limited to Rust parser/format checks and Git whitespace checks. Run the focused core integration/unit tests and TUI retry tests when compilation is authorized and sufficient disk space is available, then build the matching CLI and managed server package before activating the change. The school profile's separate disabled `auto_resume_usage_limits` setting has not been changed.
+At Jin's request, this patch was initially saved without compilation, Cargo tests, packaging, or installation. Subsequent build/test results are recorded above. The matching CLI and managed server package still need installation and activation before these source changes affect running sessions. The school profile's separate disabled `auto_resume_usage_limits` setting has not been changed.
 
 Base: official `rust-v0.163.0` (commit `8308618`), with local changes on
 `auto-resume-usage-limit-0.163`. The earlier 0.159.2 checkout is unchanged.
