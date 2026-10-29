@@ -18,14 +18,18 @@ requested shutdown of the old process, reached its 60-second grace deadline,
 and force-stopped it before starting the new process. Personal conversations
 were not automatically resumed or sent new prompts.
 
-Activation verification is still pending: the personal process launched from
-this execution environment fails `config/read` with `Failed to synchronize
-managed preferences`. The old personal process could read configuration before
-replacement, and the untouched school process still can. CLI smoke tests show
-the same failure before a model request. Explicit CF home/login-name variables
-did not resolve it. The execution environment cannot access the normal macOS
-launch context, and Computer Use service startup also failed. Jin was asked to
-run this from a normal Terminal so configuration loading can be verified:
+Personal activation was verified after Jin restarted the server from a normal
+Terminal (PID 14518). Its control socket responds, `config/read` succeeds,
+automatic quota recovery is enabled, and the managed executable's SHA-256
+matches the installed CLI and tested release build. No threads were loaded at
+verification time, and no model request was sent.
+
+The personal process initially launched from this execution environment failed
+`config/read` with `Failed to synchronize managed preferences`. Explicit CF
+home/login-name variables did not resolve it, and access to the normal macOS
+launch context and Computer Use service was unavailable. Restarting from Jin's
+Terminal resolved the configuration error without changing the binary or
+disabling preferences checks:
 
 ```sh
 env CODEX_AUTO_RESUME_HOME="$HOME/.codex" codex-auto-resume app-server daemon restart
