@@ -145,11 +145,30 @@ async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -
     if !auth.uses_codex_backend() {
         return false;
     }
-    let client = codex_backend_client::Client::from_auth(
+    let runtime = if turn.config.features.enabled(Feature::RuntimeAgentInstances) {
+        let Some(runtime) = sess.services.runtime_auth.get() else {
+            tracing::debug!("runtime authentication is not initialized; retaining usage-limit reset timer");
+            return false;
+        };
+        Some((runtime.clone(), turn.config.runtime_auth_mode))
+    } else {
+        None
+    };
+    let client = match codex_backend_client::Client::from_auth_with_runtime(
         turn.config.chatgpt_base_url.clone(),
         &auth,
         factory,
-    );
+        runtime.as_ref(),
+        /*headers*/ &Default::default(),
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!(%error, "usage-limit recovery client setup failed; retaining reset timer");
+            return false;
+        }
+    };
     match client.get_rate_limits_with_reset_credits().await {
         Ok(response) => {
             if let Some(snapshot) = recovery_snapshot(

@@ -49,7 +49,7 @@ async fn quota_warnings_are_emitted_once_and_survive_native_replay() -> Result<(
 async fn settled_tool_precedes_queued_output_and_is_not_emitted_twice() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    let item = |status| ThreadItem::DynamicToolCall {
+    let item = |status| ThreadItemPayload::DynamicToolCall {
         id: "lookup".into(),
         namespace: None,
         tool: "lookup".into(),
@@ -112,16 +112,60 @@ async fn settled_tool_precedes_queued_output_and_is_not_emitted_twice() -> Resul
     assert!(text.find("unique result").unwrap() < text.find("later output").unwrap());
     app.flush_native_history(&mut tui);
     assert_eq!(tui.pending_history_lines_for_test(), lines);
-    // Rollback replay consumes even a queue larger than one frame's drain budget.
+    // Deliberate source replay consumes even a queue larger than one frame's drain budget.
     for cell in app.transcript_cells.iter().rev().take(CELLS_PER_FRAME + 1) {
         app.native_history.defer(cell);
     }
-    app.rebuild_transcript_after_backtrack(
-        &mut tui,
-        ratatui::layout::Size::new(/*width*/ 80, /*height*/ 24).into(),
-    )?;
+    app.native_history.replayed();
     let replayed = tui.pending_history_lines_for_test();
     app.flush_native_history(&mut tui);
     assert_eq!(tui.pending_history_lines_for_test(), replayed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_reflow_drains_all_settled_output_before_superseding_the_journal() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    for index in 0..CELLS_PER_FRAME + 2 {
+        let cell: Arc<dyn HistoryCell> = Arc::new(history_cell::PlainHistoryCell::new(vec![format!("unprinted final table row {index}").into()]));
+        app.native_history.defer(&cell);
+        app.transcript_cells.push(cell);
+    }
+
+    app.flush_native_history_for_visible_reflow(&mut tui);
+    app.native_history.replayed();
+
+    let lines = tui.pending_history_lines_for_test();
+    let text = lines.iter().map(|line| line.line.to_string()).collect::<Vec<_>>().join("\n");
+    for index in 0..CELLS_PER_FRAME + 2 {
+        assert_eq!(text.lines().filter(|line| *line == format!("unprinted final table row {index}")).count(), 1);
+    }
+    app.flush_native_history_for_visible_reflow(&mut tui);
+    assert_eq!(tui.pending_history_lines_for_test(), lines);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_prompt_revert_preserves_the_marker_without_repeating_retained_history() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.insert_history_cell(&mut tui, Box::new(history_cell::PlainHistoryCell::new(vec!["retained-answer-sentinel".into()])));
+    // The answer has already reached the terminal, while the post-trim revert marker is still queued for the next draw.
+    tui.clear_pending_history_lines();
+    app.insert_history_cell(&mut tui, Box::new(history_cell::PlainHistoryCell::new(vec!["revert-marker-sentinel".into()])));
+    let marker = tui.pending_history_lines_for_test();
+    app.transcript_reflow.schedule_immediate();
+
+    app.rebuild_transcript_after_backtrack(&mut tui, ratatui::layout::Size::new(80, 24).into())?;
+
+    assert_eq!(tui.pending_history_lines_for_test(), marker, "rollback must preserve the new marker and avoid queuing the retained answer again");
+    assert!(!app.transcript_reflow.has_pending_reflow());
+    assert_eq!(app.transcript_cells.len(), 2);
+
+    app.insert_history_cell(&mut tui, Box::new(history_cell::PlainHistoryCell::new(vec!["retained-queued-output-sentinel".into()])));
+    let queued = tui.pending_history_lines_for_test();
+    app.rebuild_transcript_after_backtrack(&mut tui, ratatui::layout::Size::new(80, 24).into())?;
+    assert_eq!(tui.pending_history_lines_for_test(), queued, "rollback must not silently discard legitimate retained output that has not reached the terminal yet");
     Ok(())
 }

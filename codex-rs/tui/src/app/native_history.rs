@@ -115,6 +115,16 @@ impl NativeHistory {
 }
 
 impl App {
+    /// A visible repaint cannot recover unprinted output once it has been removed from the journal, so drain the settled prefix before replacing any visible rows.
+    pub(super) fn flush_native_history_for_visible_reflow(&mut self, tui: &mut tui::Tui) {
+        if tui.is_owned_screen() || self.overlay.is_some() {
+            return;
+        }
+        while self.native_history.pending.front().is_some_and(|entry| entry.owner.strong_count() == 0 || !is_pending(entry.source.as_ref())) {
+            self.flush_native_history(tui);
+        }
+    }
+
     pub(super) fn flush_native_history(&mut self, tui: &mut tui::Tui) {
         if tui.is_owned_screen() || self.overlay.is_some() {
             return;

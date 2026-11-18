@@ -3,6 +3,21 @@ use crate::terminal_hyperlinks::visible_lines;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn authoritative_completion_of_an_empty_stream_emits_the_completed_source() {
+    let cwd = std::env::temp_dir();
+    let mut controller = StreamController::new(Some(40), &cwd, HistoryRenderMode::Rich);
+    let completed = "Authoritative first paragraph.\n\nPreviously missing second paragraph.";
+
+    let (cell, streamed_source) = controller.finalize_with_source(Some(completed));
+
+    assert_eq!(streamed_source, Some(String::new()), "keep the original stream source so completion mismatch detection remains accurate");
+    let text = cell.expect("completed source must produce native output").display_lines(40).iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("Authoritative first paragraph."));
+    assert!(text.contains("Previously missing second paragraph."));
+    assert_eq!(controller.finalize().1, None, "finalization must reset the controller");
+}
+
+#[test]
 fn followup_preview_hides_prompts_until_complete() {
     let cwd = std::env::temp_dir();
     let mut controller = StreamController::new(Some(40), &cwd, HistoryRenderMode::Rich);

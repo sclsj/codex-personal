@@ -209,10 +209,10 @@ impl StreamCore {
     /// remaining rows keep the stream's spacing so emitted offsets stay valid. Consolidation
     /// renders the returned source with the completed cell's spacing policy. Callers that skip
     /// `reset()` can accidentally replay a finished stream into the next answer.
-    fn finalize_remaining(&mut self) -> (Vec<HyperlinkLine>, String) {
+    fn finalize_remaining(&mut self, completed_source: Option<&str>) -> (Vec<HyperlinkLine>, String) {
         let source = self.state.collector.finalize_and_take_source();
         let mut rendered = render_source_with_list_spacing(
-            &source,
+            completed_source.unwrap_or(&source),
             self.width,
             self.cwd.as_path(),
             self.render_mode,
@@ -633,8 +633,13 @@ impl StreamController {
     /// Finalize the active stream. Returns the final cell (if any remaining lines) and the raw
     /// markdown source for consolidation.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
-        let (remaining, source) = self.core.finalize_remaining();
-        if source.is_empty() {
+        self.finalize_with_source(None)
+    }
+
+    /// Queue newly authoritative rows before visible history repair; a repaint cannot append missing output or recover archived rows.
+    pub(crate) fn finalize_with_source(&mut self, completed_source: Option<&str>) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
+        let (remaining, source) = self.core.finalize_remaining(completed_source);
+        if source.is_empty() && completed_source.is_none_or(str::is_empty) {
             self.core.reset();
             return (None, None);
         }
@@ -684,6 +689,16 @@ impl StreamController {
         self.core.has_tail()
     }
 
+    /// Include the unterminated line when handing an in-flight answer to another view.
+    pub(crate) fn source_snapshot(&self) -> String {
+        let collector = &self.core.state.collector;
+        format!(
+            "{}{}",
+            collector.committed_source(),
+            collector.pending_source()
+        )
+    }
+
     /// Completion must repair emitted rows when reference definitions can change earlier blocks.
     pub(crate) fn needs_scrollback_reflow(&self) -> bool {
         if self.has_live_tail() || self.core.render.has_reference_link_definition {
@@ -694,11 +709,7 @@ impl StreamController {
         {
             return false;
         }
-        let source = format!(
-            "{}{}",
-            self.core.state.collector.committed_source(),
-            self.core.state.collector.pending_source(),
-        );
+        let source = self.source_snapshot();
         pulldown_cmark::Parser::new(&source)
             .reference_definitions()
             .iter()
@@ -778,7 +789,7 @@ impl PlanStreamController {
     /// Finalize the active stream. Returns the final cell (if any remaining
     /// lines) plus raw markdown source for consolidation.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
-        let (remaining, source) = self.core.finalize_remaining();
+        let (remaining, source) = self.core.finalize_remaining(None);
         if source.is_empty() {
             self.core.reset();
             return (None, None);
@@ -898,7 +909,7 @@ impl PlanStreamController {
         let plan_style = proposed_plan_style();
         let plan_lines = prefix_hyperlink_lines(plan_lines, "  ".into(), "  ".into())
             .into_iter()
-            .map(|line| line.style(plan_style))
+            .map(|line| history_cell::style_proposed_plan_line(line, plan_style))
             .collect::<Vec<_>>();
         out_lines.extend(plan_lines);
         out_lines
@@ -1952,30 +1963,41 @@ mod tests {
 
     #[test]
     fn finalized_plan_stream_preserves_semantic_url_fragments() {
-        let destination = "https://example.com/a/very/long/path/to/a/table/artifact";
-        let source = format!("| Step | URL |\n| --- | --- |\n| Verify | {destination} |\n");
-        let mut ctrl = PlanStreamController::new(
-            /*width*/ Some(32),
-            &test_cwd(),
-            HistoryRenderMode::Rich,
+        crate::terminal_palette::with_test_default_colors(
+            crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            },
+            || {
+                let destination = "https://example.com/a/very/long/path/to/a/table/artifact";
+                let source = format!(
+                    "# Plan\n\n> Quote\n\n| Step | URL |\n| --- | --- |\n| Verify | {destination} |\n"
+                );
+                let mut ctrl = PlanStreamController::new(
+                    /*width*/ Some(32),
+                    &test_cwd(),
+                    HistoryRenderMode::Rich,
+                );
+                ctrl.push(&source);
+
+                let (cell, _) = ctrl.finalize();
+                let lines = cell
+                    .expect("final plan stream table cell")
+                    .display_hyperlink_lines(/*width*/ 32);
+                insta::assert_debug_snapshot!(lines);
+                let linked_rows = lines
+                    .iter()
+                    .filter(|line| !line.hyperlinks.is_empty())
+                    .collect::<Vec<_>>();
+
+                assert!(linked_rows.len() > 1);
+                assert!(linked_rows.iter().all(|line| {
+                    line.hyperlinks
+                        .iter()
+                        .all(|link| link.destination == destination)
+                }));
+            },
         );
-        ctrl.push(&source);
-
-        let (cell, _) = ctrl.finalize();
-        let lines = cell
-            .expect("final plan stream table cell")
-            .display_hyperlink_lines(/*width*/ 32);
-        let linked_rows = lines
-            .iter()
-            .filter(|line| !line.hyperlinks.is_empty())
-            .collect::<Vec<_>>();
-
-        assert!(linked_rows.len() > 1);
-        assert!(linked_rows.iter().all(|line| {
-            line.hyperlinks
-                .iter()
-                .all(|link| link.destination == destination)
-        }));
     }
 
     #[test]

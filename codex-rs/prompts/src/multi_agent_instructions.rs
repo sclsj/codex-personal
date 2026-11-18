@@ -3,7 +3,9 @@
 
 use crate::without_update_plan_instructions;
 use codex_context_fragments::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::input_text;
 
 const DEFAULT_MULTI_AGENT_V2_MODEL_OVERRIDE_USAGE_HINT_TEXT: &str = "Full-history forks (`fork_turns` omitted or `\"all\"`) inherit the parent model and reasoning effort and do not accept overrides. Only set `model` or `reasoning_effort` when explicitly requested by the user, applicable `AGENTS.md` instructions, or skill instructions; when doing so, set `fork_turns` to `\"none\"`.";
 const DEFAULT_MULTI_AGENT_V2_WAIT_AGENT_USAGE_HINT_TEXT: &str = "When waiting only for agent work, call `wait_agent` with `timeout_ms: -1` to wait without a timeout. It still wakes for agent messages, completion, new user input, or cancellation. Use a long finite timeout (up to one hour) when a real deadline or scheduled check matters. Avoid repeated short polls that return no progress. For an existing background terminal, empty `write_stdin` with `yield_time_ms: -1` waits for command exit without a timeout and remains interruptible; use finite polling when intermediate output or an interactive prompt requires attention. When wrapping a long terminal wait in `functions.exec`, also set the enclosing cell's positive `yield_time_ms` to a long value such as 3600000; use a similarly long `functions.wait` if it yields. The -1 sentinel belongs to the nested `write_stdin` tool, not the code-mode cell.";
@@ -31,9 +33,14 @@ pub enum MultiAgentRoleInstructions {
     },
 }
 
+impl MultiAgentRoleInstructions {
+    /// Content classification shared by role producers and inherited-history filtering.
+    pub const KIND: &str = "multi_agent.role_instructions";
+}
+
 impl ContextualUserFragment for MultiAgentRoleInstructions {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("multi_agent.role_instructions".to_string())
+        ContentItemKind(Self::KIND.to_string())
     }
 
     fn role(&self) -> &'static str {
@@ -51,8 +58,8 @@ impl ContextualUserFragment for MultiAgentRoleInstructions {
         ("<multi_agent_role>", "</multi_agent_role>")
     }
 
-    fn body(&self) -> String {
-        match self {
+    fn body(&self) -> ContentItem {
+        input_text(match self {
             Self::Configured(text) => text.clone(),
             Self::Composed {
                 base,
@@ -82,7 +89,7 @@ impl ContextualUserFragment for MultiAgentRoleInstructions {
                 }
                 text
             }
-        }
+        })
     }
 }
 

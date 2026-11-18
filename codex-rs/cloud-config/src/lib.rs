@@ -10,6 +10,12 @@ mod bundle_loader;
 #[cfg(not(feature = "personal-use"))]
 mod cache;
 #[cfg(not(feature = "personal-use"))]
+mod chatgpt;
+#[cfg(not(feature = "personal-use"))]
+mod config_server;
+#[cfg(not(feature = "personal-use"))]
+mod config_source;
+#[cfg(not(feature = "personal-use"))]
 mod metrics;
 #[cfg(not(feature = "personal-use"))]
 mod service;
@@ -20,6 +26,20 @@ mod validation;
 #[path = "personal_use.rs"]
 mod bundle_loader;
 
-pub use bundle_loader::cloud_config_bundle_loader;
-pub use bundle_loader::cloud_config_bundle_loader_for_storage;
-pub use bundle_loader::cloud_config_bundle_loader_for_storage_without_cache;
+pub use bundle_loader::chatgpt_config_bundle_loader;
+pub use bundle_loader::chatgpt_config_bundle_loader_for_storage;
+pub use bundle_loader::chatgpt_config_bundle_loader_for_storage_without_cache;
+
+#[cfg(feature = "personal-use")]
+pub use bundle_loader::config_server_auth_manager;
+#[cfg(feature = "personal-use")]
+pub use bundle_loader::config_server_bundle_loader;
+pub use bundle_loader::ensure_config_server_login;
+pub use bundle_loader::managed_config_auth_manager;
+pub use bundle_loader::managed_config_bundle_loader;
+pub use bundle_loader::managed_config_bundle_loader_for_auth;
+pub use bundle_loader::managed_config_bundle_loader_for_storage;
+#[cfg(not(feature = "personal-use"))]
+pub use config_server::config_server_auth_manager;
+#[cfg(not(feature = "personal-use"))]
+pub use config_server::config_server_bundle_loader;

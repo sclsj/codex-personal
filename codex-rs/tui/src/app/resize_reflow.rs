@@ -483,10 +483,7 @@ impl App {
             return Ok(());
         }
         if tui.is_owned_screen() {
-            let width = self.transcript_reflow.note_width(size.width);
-            if width.changed || width.initialized {
-                self.chat_widget.on_terminal_resize(size.width);
-            }
+            self.transcript_reflow.note_width(size.width);
             if size != tui.terminal.last_known_screen_size {
                 self.refresh_status_line();
             }
@@ -588,11 +585,12 @@ impl App {
         if self.visible_native_history(tui) && self.initial_history_replay_buffer.is_some() {
             return Ok(terminal_width);
         }
-        self.native_history.replayed();
         let visible_reflow = self.visible_native_history(tui);
         if visible_reflow {
+            self.flush_native_history_for_visible_reflow(tui);
             tui.flush_history_before_visible_reflow()?;
         }
+        self.native_history.replayed();
         let reflow_result = if visible_reflow {
             self.render_transcript_tail_for_reflow(
                 width,
@@ -661,6 +659,10 @@ impl App {
             && self
                 .resize_reflow_max_rows()
                 .is_some_and(|max_rows| rendered_rows < max_rows)
+            && !self
+                .transcript_cells
+                .iter()
+                .any(|cell| cell.as_any().is::<history_cell::ClearScreenHeader>())
     }
 
     fn request_scrollback_history_top_up(&self, rendered_rows: usize) {
@@ -678,11 +680,7 @@ impl App {
         }
     }
 
-    /// Rebuild scrollback after rollback removes transcript cells.
-    ///
-    /// Unlike resize reflow, rollback must clear the terminal even when no cells remain. Otherwise
-    /// the cancelled user prompt stays visible in scrollback despite being removed from the source
-    /// transcript.
+    /// Apply rollback to the current transcript presentation. Native history keeps previously emitted rows and appends the revert marker; replay mode rebuilds the retained source.
     pub(super) fn rebuild_transcript_after_backtrack(
         &mut self,
         tui: &mut tui::Tui,
@@ -693,40 +691,26 @@ impl App {
             tui.frame_requester().schedule_frame();
             return Ok(());
         }
+        if crate::native_scrollback::reflow_mode() != crate::native_scrollback::ReflowMode::Replay {
+            // Repainting retained source cannot erase the matching off-screen native rows. It repeats earlier answers and tool tails beside the old rows, so let the ordinary draw restore the composer and emit the queued revert marker once.
+            self.transcript_reflow.clear_pending_reflow();
+            self.transcript_reflow.clear_stream_flags();
+            return Ok(());
+        }
         self.native_history.replayed();
         let width = self.chat_widget.history_wrap_width(terminal_width.0);
         let reflowed_lines = if self.transcript_cells.is_empty() {
             self.reset_history_emission_state();
             Vec::new()
-        } else if self.visible_native_history(tui) {
-            self.render_transcript_tail_for_reflow(
-                width,
-                Some(usize::from(tui.terminal.size()?.height)),
-                false,
-            )
-            .lines
         } else {
             self.render_transcript_lines_for_reflow(width).lines
         };
 
         tui.clear_pending_history_lines();
         self.deferred_history_lines.clear();
-        if self.visible_native_history(tui) {
-            let screen_size = tui.terminal.size()?;
-            let composer_height =
-                self.with_chat_widget_frame(screen_size.width, |height, _| height);
-            crate::insert_history::replace_visible_history(
-                &mut tui.terminal,
-                &reflowed_lines,
-                composer_height,
-                screen_size,
-            )?;
-        } else {
-            self.clear_terminal_for_resize_replay(tui)?;
-            tui.insert_history_hyperlink_lines_with_wrap_policy(
-                reflowed_lines,
-                self.history_line_wrap_policy(),
-            );
+        self.clear_terminal_for_resize_replay(tui)?;
+        if !reflowed_lines.is_empty() {
+            tui.insert_history_hyperlink_lines_with_wrap_policy(reflowed_lines, self.history_line_wrap_policy());
         }
 
         Ok(())
@@ -777,6 +761,9 @@ impl App {
                 is_stream_continuation: cell.is_stream_continuation(),
             });
 
+            if cell.as_any().is::<history_cell::ClearScreenHeader>() {
+                break;
+            }
             if row_cap.is_some_and(|max_rows| rendered_rows > max_rows) {
                 history_was_truncated = true;
                 break;

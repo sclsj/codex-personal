@@ -133,11 +133,18 @@ where
     let wrap_width = area.width.max(1) as usize;
     let (wrapped, wrapped_rows) = wrap_history_hyperlink_lines(lines, wrap_width, wrap_policy);
     let wrapped_lines = wrapped_rows as u16;
+    // DECSTBM needs two distinct rows. An empty or one-row history region otherwise resets the scroll region and lets history writes overwrite the live stream preview.
+    let mode = if mode == InsertHistoryMode::Standard && area.top() <= 1 {
+        InsertHistoryMode::FullScreen
+    } else {
+        mode
+    };
     match mode {
         InsertHistoryMode::FullScreen => {
             // The existing viewport is immediately replaced in the same draw pass. Clear it
             // before terminal scrolling can move composer contents into scrollback.
-            terminal.clear_after_position(area.as_position())?;
+            crate::native_scrollback::clear_visible_rows(terminal.backend_mut(), area.top(), screen_size.height)?;
+            terminal.invalidate_viewport();
             let writer = terminal.backend_mut();
             queue!(writer, MoveTo(/*x*/ 0, area.top()))?;
             for (index, line) in wrapped.iter().enumerate() {
@@ -285,12 +292,13 @@ where
     }
     let start = terminal.owned_visible_start(screen_size);
     let composer_height = composer_height.min(screen_size.height.saturating_sub(start));
-    let budget = usize::from(
+    // A shrinking stream preview creates more free screen space without bringing archived history back onto the screen. Repainting a larger canonical suffix would repeat those archived rows immediately above this replacement.
+    let budget = usize::from(terminal.visible_history_rows().min(
         screen_size
             .height
             .saturating_sub(start)
             .saturating_sub(composer_height),
-    );
+    ));
     // Even URL-only lines must fit one physical row: an implicit wrap here could
     // overwrite the composer or scroll the bottom row during a resize repaint.
     let mut wrapped = Vec::new();
@@ -591,6 +599,87 @@ mod tests {
             );
             assert!(scrollback.contents().contains("shell 0"));
         }
+    }
+
+    #[test]
+    fn visible_reflow_does_not_resurrect_archived_rows_when_a_stream_preview_shrinks() {
+        let width = 40;
+        let height = 8;
+        let mut terminal = crate::custom_terminal::Terminal::with_options(VT100Backend::with_scrollback(width, height, 32)).unwrap();
+        let source = plain_hyperlink_lines(vec![
+            Line::from("archived paragraph first row"),
+            Line::from("archived paragraph second row"),
+            Line::from("visible paragraph first row"),
+            Line::from("visible paragraph second row"),
+            Line::from("visible final first row"),
+            Line::from("visible final second row"),
+        ]);
+        let mut physical_rows = source.iter().map(|line| line.line.to_string()).collect::<Vec<_>>();
+        physical_rows.extend((0..4).map(|index| format!("disposable preview {index}")));
+        write!(terminal.backend_mut(), "{}", physical_rows.join("\r\n")).unwrap();
+        terminal.set_viewport_area(Rect::new(0, 4, width, 4));
+        terminal.note_history_rows_inserted(4);
+        let mut before = terminal.backend().vt100().screen().clone();
+        before.set_scrollback(usize::MAX);
+        assert_eq!(before.scrollback(), 2);
+
+        replace_visible_history(&mut terminal, &source, 2, Size::new(width, height)).unwrap();
+
+        let screen = terminal.backend().vt100().screen();
+        let visible = screen.contents();
+        assert!(!visible.contains("archived paragraph"), "archived rows were copied back into the visible screen: {visible}");
+        assert!(visible.contains("visible paragraph first row"));
+        assert!(visible.contains("visible final second row"));
+        assert!(!visible.contains("disposable preview"));
+        assert_eq!(terminal.viewport_area, Rect::new(0, 4, width, 2));
+        let mut after = screen.clone();
+        after.set_scrollback(usize::MAX);
+        assert_eq!(after.scrollback(), before.scrollback());
+        assert_eq!(after.rows(0, width).take(2).collect::<Vec<_>>(), before.rows(0, width).take(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn standard_history_insertion_with_fewer_than_two_history_rows_archives_output_once() {
+        for viewport_top in [0, 1] {
+            let width = 40;
+            let height = 6;
+            let mut terminal = crate::custom_terminal::Terminal::with_options(VT100Backend::with_scrollback(width, height, 32)).unwrap();
+            terminal.set_viewport_area(Rect::new(0, viewport_top, width, height - viewport_top));
+            for row in 0..height {
+                queue!(terminal.backend_mut(), MoveTo(0, row), Print(if row < viewport_top { "prior history" } else { "disposable preview" })).unwrap();
+            }
+            let lines = (0..4).map(|index| Line::from(format!("committed history {index}"))).collect();
+
+            insert_history_lines(&mut terminal, lines).unwrap();
+
+            let screen = terminal.backend().vt100().screen();
+            assert!(!screen.contents().contains("disposable preview"));
+            let mut archive = screen.clone();
+            archive.set_scrollback(usize::MAX);
+            let history = archive.contents();
+            assert!(!history.contains("disposable preview"));
+            for index in 0..4 {
+                assert_eq!(history.matches(&format!("committed history {index}")).count(), 1, "viewport top {viewport_top}: {history}");
+            }
+            assert_eq!(history.contains("prior history"), viewport_top == 1);
+        }
+    }
+
+    #[test]
+    fn full_screen_history_insertion_clears_rows_without_archiving_the_disposable_preview() {
+        let screen_size = Size::new(40, 6);
+        let cursor = ratatui::layout::Position::new(2, 5);
+        let backend = ratatui::backend::CrosstermBackend::new(Vec::<u8>::new());
+        let mut terminal = crate::custom_terminal::Terminal::with_screen_size_and_cursor_position_for_test(backend, screen_size, cursor);
+        terminal.set_viewport_area(Rect::new(0, 0, screen_size.width, screen_size.height));
+
+        insert_history_lines(&mut terminal, vec![Line::from("committed row")]).unwrap();
+
+        let wire = String::from_utf8(terminal.backend().writer().clone()).unwrap();
+        assert!(!wire.contains('J'), "ED0 at the origin archives the old screen in tmux: {wire:?}");
+        assert!(wire.contains("\x1b[2K"));
+        assert!(wire.ends_with("\x1b[6;3H"), "restore the physical cursor after writing history: {wire:?}");
+        assert_eq!(terminal.last_known_cursor_pos, cursor);
     }
 
     #[test]
@@ -1005,6 +1094,140 @@ mod tests {
     }
 
     #[test]
+    fn vt100_spoken_prompt_keeps_its_marker_color_without_a_terminal_palette() {
+        use crate::history_cell::HistoryCell;
+        use crate::history_cell::new_spoken_user_prompt;
+
+        crate::terminal_palette::with_test_default_colors(
+            /*colors*/ None::<crate::terminal_probe::DefaultColors>,
+            || {
+                let width = 30;
+                let lines = new_spoken_user_prompt("hello from voice".into())
+                    .display_hyperlink_lines(width);
+                let mut snapshots = Vec::new();
+                for policy in [
+                    HistoryLineWrapPolicy::PreWrap,
+                    HistoryLineWrapPolicy::Terminal,
+                ] {
+                    let mut backend = VT100Backend::new(width, /*height*/ 1);
+                    let (wrapped, _) =
+                        wrap_history_hyperlink_lines(&lines[1..2], usize::from(width), policy);
+                    write_history_line(&mut backend, &wrapped[0], usize::from(width))
+                        .expect("write spoken prompt");
+                    let screen = backend.vt100().screen();
+                    let marker = screen.cell(/*row*/ 0, /*col*/ 0).unwrap();
+                    let text = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                    let margin = screen.cell(/*row*/ 0, width - 1).unwrap();
+                    snapshots.push(format!(
+                        "{policy:?}: {}\nmarker: {:?}, text: {:?}, background: {:?}",
+                        screen.rows(/*start*/ 0, width).next().unwrap().trim_end(),
+                        marker.fgcolor(),
+                        text.fgcolor(),
+                        margin.bgcolor(),
+                    ));
+                }
+                insta::assert_snapshot!(snapshots.join("\n"), @"
+                PreWrap: › hello from voice
+                marker: Idx(1), text: Rgb(238, 238, 238), background: Rgb(68, 68, 68)
+                Terminal: › hello from voice
+                marker: Idx(1), text: Rgb(238, 238, 238), background: Rgb(68, 68, 68)
+                ");
+            },
+        );
+    }
+
+    #[test]
+    fn vt100_preserves_bold_at_the_start_of_a_typed_prompt() {
+        use crate::history_cell::HistoryCell;
+        use crate::history_cell::new_user_prompt;
+
+        let width = 30;
+        let lines = new_user_prompt("**Bold** plain".into(), vec![], vec![], vec![])
+            .display_hyperlink_lines(width);
+        let row = lines
+            .iter()
+            .find(|line| line.line.to_string().starts_with("› "))
+            .expect("prompt row");
+        let mut backend = VT100Backend::new(width, /*height*/ 1);
+        write_history_line(&mut backend, row, usize::from(width)).unwrap();
+
+        let screen = backend.vt100().screen();
+        let row = screen.rows(/*start*/ 0, width).next().unwrap();
+        let marker = screen.cell(/*row*/ 0, /*col*/ 0).unwrap();
+        let first = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+        let plain = screen.cell(/*row*/ 0, /*col*/ 7).unwrap();
+        let snapshot = format!(
+            "{}\nmarker dim: {}, first word bold: {}, trailing word bold: {}",
+            row.trim_end(),
+            marker.dim(),
+            first.bold(),
+            plain.bold(),
+        );
+        insta::assert_snapshot!(snapshot, @"
+        › Bold plain
+        marker dim: true, first word bold: true, trailing word bold: false
+        ");
+    }
+
+    #[test]
+    fn vt100_prompt_keeps_text_element_accent_without_a_terminal_palette() {
+        use crate::history_cell::HistoryCell;
+        use crate::history_cell::new_user_prompt;
+        use codex_protocol::user_input::TextElement;
+
+        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
+            let message = "[Image #1] details";
+            let element = TextElement::new((0..10).into(), Some("[Image #1]".into()));
+            let lines = new_user_prompt(message.into(), vec![element], vec![], vec![])
+                .display_hyperlink_lines(/*width*/ 30);
+            for policy in [
+                HistoryLineWrapPolicy::PreWrap,
+                HistoryLineWrapPolicy::Terminal,
+            ] {
+                let (rows, _) =
+                    wrap_history_hyperlink_lines(&lines[1..2], /*wrap_width*/ 30, policy);
+                let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+                write_history_line(&mut backend, &rows[0], /*wrap_width*/ 30).unwrap();
+                let screen = backend.vt100().screen();
+                let element = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                let plain = screen.cell(/*row*/ 0, /*col*/ 13).unwrap();
+                assert_ne!(element.fgcolor(), plain.fgcolor());
+                assert_eq!(element.bgcolor(), plain.bgcolor());
+            }
+        });
+    }
+
+    #[test]
+    fn vt100_async_reply_keeps_inline_code_color_without_a_terminal_palette() {
+        use crate::async_question_reply::AsyncQuestionReply;
+        use crate::history_cell::HistoryCell;
+        use crate::history_cell::new_user_prompt;
+
+        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
+            let answer = "Use `main`";
+            let reply = AsyncQuestionReply {
+                question_item_id: "ask".into(),
+                question: "Which branch?".into(),
+                answer: answer.into(),
+            };
+            let lines = new_user_prompt(answer.into(), vec![], vec![], vec![])
+                .with_async_replies(vec![reply], std::path::Path::new("."))
+                .display_hyperlink_lines(/*width*/ 30);
+            let row = lines
+                .iter()
+                .find(|row| row.line.to_string().contains("Use main"))
+                .unwrap();
+            let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+            write_history_line(&mut backend, row, /*wrap_width*/ 30).unwrap();
+            let screen = backend.vt100().screen();
+            let plain = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+            let code = screen.cell(/*row*/ 0, /*col*/ 6).unwrap();
+            assert_eq!(plain.fgcolor(), vt100::Color::Rgb(238, 238, 238));
+            assert_ne!(code.fgcolor(), plain.fgcolor());
+        });
+    }
+
+    #[test]
     fn vt100_user_message_url_wrap_preserves_gutter_and_background() {
         use crate::history_cell::HistoryCell;
         use crate::history_cell::UserHistoryCell;
@@ -1022,7 +1245,7 @@ mod tests {
 
         let url = "https://example.test/forwarded/threads/10930?page=1&queue=customer_support_unprocessed&forwardedScope=all";
         let cell = UserHistoryCell {
-            spoken: false,
+            presentation: Default::default(),
             message: url.to_string(),
             text_elements: Vec::new(),
             local_image_paths: Vec::new(),
