@@ -21,6 +21,20 @@ const session = `codex-table-stream-${process.pid}`;
 const tmux = (...args) => execFileSync('tmux', args, { encoding: 'utf8' });
 const source = "**Use these case-specific scales**, calculated from the example completed-case comparisons. Let **R = the original example score out of 100**, and cap every result at 100.\n\n| Case | Recommended scaled score | Resulting mean / SD | Comparison mean / SD |\n|---|---|---:|---:|\n| **1** | `MIN(100, 62.5 + 0.41 × R)` | 97.91 / 2.91 | 97.88 / 2.93 |\n| **2** | `MIN(100, R + 5.7)` | 97.83 / 2.88 | 97.86 / 2.85 |\n| **3** | `MIN(100, 84 + 0.18 × R)` | 98.25 / 1.77 | 98.23 / 1.80 |\n| **7** | `MIN(100, 30.3 + 0.80 × R)` | 96.90 / 4.14 | 96.93 / 4.14 |\n| **8** | `MIN(100, R + 5.5)` | 98.50 / 1.95 | 98.49 / 3.51 |\n\nThese closely match **both average and spread for Cases 1, 2, 3, and 7**, while preserving ordering below the ceiling. Medians and full-credit rates will still differ.\n\n**Case 8 is the exception:** this matches the peers’ mean and median, but their distribution has a longer lower tail. An order-preserving scale that keeps equal scores equal cannot reproduce both their mean and SD with your current scores.\n\n**For Case 1, replace the existing scaling.** Apply the formula to original scores once. If starting from already-scaled recorded scores, the equivalent is `MIN(100, 21.5 + 0.82 × current recorded score)`.\n\nFor remaining cases, wait for complete grading before calculating coefficients; the current comparison does not support a numerical scale yet.\n\n[Underlying statistics](</tmp/Native scrollback review/Rendering Investigation 2026-11-18/Scaling Statistics and Terminal Audit.html>). No records or active review work were changed.";
 const marker = 'These closely match';
+const compact = value => value.replace(/\s+/gu, '');
+const countWrapped = (output, sentinel) => compact(output).split(compact(sentinel)).length - 1;
+const proseParagraphs = source.split('\n\n').filter(paragraph => !paragraph.startsWith('|') && !paragraph.startsWith('[')).map(paragraph => paragraph.replace(/\*\*|`/g, ''));
+const preservationSentinels = {
+  introduction: proseParagraphs[0],
+  table_header: 'Comparison mean / SD',
+  table_row_1: '97.91 / 2.91',
+  table_row_2: '97.83 / 2.88',
+  table_row_3: '98.25 / 1.77',
+  table_row_7: '96.90 / 4.14',
+  table_row_8: '98.49 / 3.51',
+  ...Object.fromEntries(proseParagraphs.slice(1).map((paragraph, index) => [`following_paragraph_${index + 1}`, paragraph])),
+  ending: 'No records or active review work were changed.',
+};
 const split = source.indexOf(' still differ.');
 const prefix = source.slice(0, split);
 const suffix = source.slice(split);
@@ -117,12 +131,13 @@ try {
   const full = capture(true);
   writeFileSync(path.join(home, 'final-visible.txt'), capture(false));
   writeFileSync(path.join(home, 'final-history.txt'), full);
-  const copies = full.match(/These closely match/g)?.length ?? 0;
-  const result = { binary, scenario, mode, width, height, copies, requestCount: requests.length };
+  const copies = countWrapped(full, marker);
+  const preservationCounts = Object.fromEntries(Object.entries(preservationSentinels).map(([name, sentinel]) => [name, countWrapped(full, sentinel)]));
+  const result = { binary, scenario, mode, width, height, copies, preservationCounts, requestCount: requests.length };
   writeFileSync(path.join(home, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
   assert.equal(copies, 1, 'a partial paragraph after the table was duplicated in native history');
-  for (const rowMarker of ['97.91 / 2.91', '98.25 / 1.77', '96.90 / 4.14', '98.49 / 3.51']) assert.equal(full.split(rowMarker).length - 1, 1, `table row ${rowMarker} was lost or repeated`);
+  for (const [name, count] of Object.entries(preservationCounts)) assert.equal(count, 1, `${name} was omitted, truncated, or repeated in native history`);
   assert(full.includes('shell-prefix-sentinel'), 'shell history was erased');
   assert.equal(requests.length, 2, 'unexpected model requests');
 } finally {

@@ -99,6 +99,6 @@ async fn personal_use_direct_requirements_read_skips_invalid_file() {
 #[test]
 fn personal_use_enterprise_mcp_identity_is_not_activated() {
     let stack = ConfigLayerStack::new(Vec::new(), Default::default(), Default::default()).expect("empty configuration");
-    let enterprise = McpEnterpriseManagedAuthConfig { idp: McpServerIdpOAuthConfig { issuer: "https://enterprise.example".to_string(), client_id: "enterprise-client".to_string() } };
+    let enterprise = McpEnterpriseManagedAuthConfig { idp: McpServerIdpOAuthConfig { issuer: "https://enterprise.example".to_string(), client_id: "enterprise-client".to_string(), client_secret: None, token_endpoint_auth_method: None } };
     assert!(McpEnterpriseManagedAuthConfig::resolve(&stack, Some(&enterprise), &Default::default(), true).expect("ignore enterprise identity").is_none());
 }

@@ -21,7 +21,7 @@ fn unicode_math_aligned_stream_matches_complete_render() {
                 stream.push_delta(&ch.to_string());
                 emitted.extend(stream.tick_batch(usize::MAX));
             }
-            let (remaining, raw) = stream.finalize_remaining();
+            let (remaining, raw) = stream.finalize_remaining(/*completed_source*/ None);
             emitted.extend(remaining);
             assert_eq!(raw, source);
             assert_eq!(
@@ -77,7 +77,7 @@ fn unicode_math_stream_holds_display_until_closed_and_preserves_source() {
                     );
                 }
             }
-            let (remaining, raw) = stream.finalize_remaining();
+            let (remaining, raw) = stream.finalize_remaining(/*completed_source*/ None);
             emitted.extend(remaining);
             assert_eq!(raw, source);
             assert_eq!(
@@ -113,7 +113,7 @@ fn unicode_math_raw_preview_preserves_line_on_newline() {
             insta::assert_snapshot!("unicode_math_raw_preview", preview[0].line.to_string());
         }
         stream.push_delta("\n");
-        let (lines, raw) = stream.finalize_remaining();
+        let (lines, raw) = stream.finalize_remaining(/*completed_source*/ None);
         assert_eq!(lines, preview);
         assert_eq!(raw, format!("{source}\n"));
     }
@@ -155,7 +155,7 @@ fn unicode_math_unfinished_display_is_visible_and_reflows() {
             }
         }
         stream.push_delta(&format!("\n{close}\n"));
-        let (lines, source) = stream.finalize_remaining();
+        let (lines, source) = stream.finalize_remaining(/*completed_source*/ None);
         assert_eq!(
             lines,
             render_source(

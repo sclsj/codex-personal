@@ -22,7 +22,7 @@ fn empty_list_item_stays_mutable_until_finalization() {
         stream.push_delta(marker);
         let mut emitted = stream.tick_batch(usize::MAX);
         stream.push_delta(continuation);
-        let (remaining, source) = stream.finalize_remaining();
+        let (remaining, source) = stream.finalize_remaining(/*completed_source*/ None);
         emitted.extend(remaining);
         assert_eq!(
             emitted,
@@ -51,7 +51,7 @@ fn resizing_does_not_drop_held_list_marker() {
     assert!(stream.tick_batch(usize::MAX).len() > 1);
     stream.push_delta("8.\n");
     stream.set_width(Some(40));
-    let (remaining, _) = stream.finalize_remaining();
+    let (remaining, _) = stream.finalize_remaining(/*completed_source*/ None);
     assert_eq!(
         remaining.last().map(|line| line.line.to_string()),
         Some("8. ".to_string())
@@ -98,7 +98,7 @@ fn lists_match_incremental_and_emitted_responses() {
                 assert_eq!(stream.render.lines, render(&committed));
             }
         }
-        let (remaining, _) = stream.finalize_remaining();
+        let (remaining, _) = stream.finalize_remaining(/*completed_source*/ None);
         emitted.extend(remaining);
         assert_eq!(emitted, render(source), "lists={lists}");
     }
@@ -177,7 +177,7 @@ fn rendering_preferences_match_incremental_final_and_emitted_responses() {
                             .any(|line| line.line.to_string() == "Prose after the table.")
                     );
                 }
-                let (remaining, _) = stream.finalize_remaining();
+                let (remaining, _) = stream.finalize_remaining(/*completed_source*/ None);
                 emitted.extend(remaining);
                 assert_eq!(emitted, render(&source), "{mermaid}/{math}/{tables}");
             }

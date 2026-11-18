@@ -156,7 +156,7 @@ mod tests {
     ) {
         let area = terminal.viewport_area;
         terminal
-            .draw_with_size(size, |frame| {
+            .draw_with_size(size, &mut Vec::new(), |frame| {
                 let buffer = frame.buffer_mut();
                 buffer.set_string(0, area.y, "unsent-draft", ratatui::style::Style::default());
                 buffer.set_string(

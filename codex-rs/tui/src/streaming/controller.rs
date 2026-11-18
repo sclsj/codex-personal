@@ -633,7 +633,7 @@ impl StreamController {
     /// Finalize the active stream. Returns the final cell (if any remaining lines) and the raw
     /// markdown source for consolidation.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
-        self.finalize_with_source(None)
+        self.finalize_with_source(/*completed_source*/ None)
     }
 
     /// Queue newly authoritative rows before visible history repair; a repaint cannot append missing output or recover archived rows.
@@ -789,7 +789,7 @@ impl PlanStreamController {
     /// Finalize the active stream. Returns the final cell (if any remaining
     /// lines) plus raw markdown source for consolidation.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
-        let (remaining, source) = self.core.finalize_remaining(None);
+        let (remaining, source) = self.core.finalize_remaining(/*completed_source*/ None);
         if source.is_empty() {
             self.core.reset();
             return (None, None);
