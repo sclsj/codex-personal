@@ -33,7 +33,7 @@ pub async fn load_managed_requirements_state(
         strict_config,
         cloud_config_bundle,
     } = options.into();
-    if overrides.ignore_managed_requirements {
+    if !crate::MANAGED_POLICY_ENABLED || overrides.ignore_managed_requirements {
         return Ok(ConfigRequirementsToml::default());
     }
 
@@ -80,7 +80,7 @@ pub(super) async fn load_requirements_from_sources(
     let mut requirements_layers = Vec::new();
     let mut system_requirements_layer = None;
     let managed_preferences_requirements_layer;
-    if !overrides.ignore_managed_requirements {
+    if crate::MANAGED_POLICY_ENABLED && !overrides.ignore_managed_requirements {
         #[cfg(target_os = "macos")]
         {
             let base_dir = AbsolutePathBuf::from_absolute_path(codex_home)?;
@@ -106,7 +106,7 @@ pub(super) async fn load_requirements_from_sources(
     let loaded_config_layers =
         layer_io::load_config_layers_internal(fs, codex_home, overrides.clone(), strict_config)
             .await?;
-    if !overrides.ignore_managed_requirements {
+    if crate::MANAGED_POLICY_ENABLED && !overrides.ignore_managed_requirements {
         requirements_layers.extend(system_requirements_layer);
         requirements_layers.extend(bundle_requirements);
         // Legacy managed_config.toml contributes approval and sandbox requirements.

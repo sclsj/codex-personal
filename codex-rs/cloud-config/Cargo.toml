@@ -7,6 +7,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+personal-use = ["codex-config/personal-use"]
+
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }

@@ -403,6 +403,48 @@ async fn raw_output_mode_can_change_without_inserting_notice() {
 }
 
 #[tokio::test]
+async fn generic_active_cell_flush_never_commits_stream_previews() {
+    for plan in [false, true] {
+        let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        let lines = vec![Line::from("preview-only-prefix").into()];
+        chat.transcript.active_cell = Some(if plan {
+            Box::new(history_cell::StreamingPlanTailCell::new(lines, false))
+        } else {
+            Box::new(history_cell::StreamingAgentTailCell::new(lines, true))
+        });
+        while rx.try_recv().is_ok() {}
+
+        chat.flush_active_cell();
+
+        assert!(chat.transcript.active_cell.is_none());
+        assert!(drain_insert_history(&mut rx).is_empty(), "a viewport preview must never become a permanent transcript cell");
+    }
+}
+
+#[tokio::test]
+async fn active_cell_flush_preserves_stream_source_for_authoritative_completion() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.handle_streaming_delta("preview-only-prefix".into());
+    assert!(chat.has_active_stream_tail());
+    while rx.try_recv().is_ok() {}
+
+    chat.flush_active_cell();
+    assert!(chat.stream_controller.is_some());
+    chat.handle_streaming_delta("; completed suffix".into());
+    chat.finalize_completed_assistant_message(Some("preview-only-prefix; completed suffix"));
+
+    let mut consolidated = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::InsertHistoryCell(cell) => assert!(!cell.as_any().is::<history_cell::StreamingAgentTailCell>()),
+            AppEvent::ConsolidateAgentMessage { source, .. } => consolidated.push(source),
+            _ => {}
+        }
+    }
+    assert_eq!(consolidated, vec!["preview-only-prefix; completed suffix".to_string()]);
+}
+
+#[tokio::test]
 async fn flush_answer_stream_keeps_default_reflow_for_plain_text_tail() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let cwd = chat.config.cwd.to_path_buf();

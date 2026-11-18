@@ -116,6 +116,9 @@ impl McpEnterpriseManagedAuthConfig {
         servers: &std::collections::HashMap<String, McpServerConfig>,
         xaa_enabled: bool,
     ) -> io::Result<Option<Self>> {
+        if !crate::MANAGED_POLICY_ENABLED {
+            return Ok(None);
+        }
         validate_ema_auth_sources(stack, servers)?;
         validate_xaa_opt_in_source(stack, xaa_enabled)?;
         Self::from_config_layers(stack, fallback)

@@ -191,6 +191,30 @@ mod tests {
     }
 
     #[test]
+    fn native_resize_records_geometry_before_pending_history_is_flushed() {
+        use super::scrollback::ScrollbackStrategy;
+        use super::update_append_viewport;
+        use ratatui::layout::Size;
+
+        let mut terminal = CustomTerminal::with_options(VT100Backend::with_scrollback(80, 12, 100)).expect("terminal");
+        terminal.set_viewport_area(Rect::new(0, 9, 80, 3));
+        draw_append_fixture(&mut terminal, Size::new(80, 12));
+        write!(terminal.backend_mut(), "\x1b[6S").expect("physical resize shift");
+        terminal.backend_mut().set_size(40, 6);
+        let size = Size::new(40, 6);
+
+        update_append_viewport(&mut terminal, 3, size, Some(Rect::new(0, 3, 80, 3)), ScrollbackStrategy::Standard).expect("reconcile resize before raw output");
+
+        assert_eq!(terminal.last_known_screen_size, size, "history repair must not use old geometry or reinterpret its own cursor writes as resize movement");
+        crate::insert_history::insert_history_lines(&mut terminal, vec![Line::from("pending-history-sentinel")]).expect("flush pending output at the reconciled size");
+        draw_append_fixture(&mut terminal, size);
+        let contents = terminal.backend().vt100().screen().contents();
+        assert!(contents.contains("pending-history-sentinel"), "{contents}");
+        assert_eq!(contents.matches("unsent-draft").count(), 1, "{contents}");
+        assert_eq!(contents.matches("live-footer").count(), 1, "{contents}");
+    }
+
+    #[test]
     fn append_resize_clears_relocated_footer_not_pre_resize_coordinates() {
         use super::scrollback::ScrollbackStrategy;
         use super::update_append_viewport;
@@ -890,6 +914,8 @@ where
         terminal.clear_native_rows_from(clear_y, screen_size)?;
         terminal.set_viewport_area(area);
         terminal.invalidate_viewport();
+        // Geometry is already reconciled even when a history repair runs before the next draw. Raw output must not use the old dimensions or cause a second cursor-relocation probe.
+        terminal.resize(screen_size)?;
         return Ok(true);
     }
     Ok(false)
@@ -1371,16 +1397,22 @@ impl Tui {
         self.pending_history_lines.clear();
     }
 
-    /// A visible-only repaint cannot regenerate older rows in scrollback. Commit
-    /// legitimate queued output first, instead of dropping it as a full replay does.
-    pub(crate) fn flush_history_before_visible_reflow(&mut self) -> std::io::Result<()> {
-        let size = self.terminal.last_known_screen_size;
+    /// A visible-only repaint cannot regenerate older rows in scrollback. Reconcile physical resize geometry before committing legitimate queued output, rather than dropping it as a full replay does.
+    pub(crate) fn flush_history_before_visible_reflow(&mut self) -> Result<()> {
+        let size = self.terminal.size()?;
+        if size != self.terminal.last_known_screen_size {
+            // This runs before the ordinary draw's resize handling. Query the original cursor before raw history writes or repainting replace it, and do not query the post-repaint cursor again as though it were a resize report.
+            let relocated = self.pending_viewport_area(size, /*include_unmoved*/ true)?;
+            let height = self.terminal.viewport_area.height;
+            update_append_viewport(&mut self.terminal, height, size, relocated, self.scrollback)?;
+        }
         Self::flush_pending_history_lines(
             &mut self.terminal,
             &mut self.pending_history_lines,
             self.scrollback,
             size,
-        )
+        )?;
+        Ok(())
     }
 
     pub(crate) fn clear_for_thread_switch(&mut self) -> Result<()> {

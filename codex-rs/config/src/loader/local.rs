@@ -295,6 +295,12 @@ async fn local_requirements_layers(
     overrides: &LoaderOverrides,
     loaded_managed: layer_io::LoadedConfigLayers,
 ) -> io::Result<LocalTomlLayerStack<RequirementSource>> {
+    if !crate::MANAGED_POLICY_ENABLED {
+        return Ok(LocalTomlLayerStack {
+            layers: Vec::new(),
+            cloud_insertion_index: 0,
+        });
+    }
     let system_file = system_requirements_toml_file_with_overrides(overrides)?;
     let system = load_requirements_toml(fs, &system_file).await?;
     let cloud_insertion_index = usize::from(system.is_some());

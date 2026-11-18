@@ -24,7 +24,7 @@ impl LocalApplicationRequirements {
         &self,
         cloud: CloudRequirementsTomlBundle,
     ) -> io::Result<Option<ApplicationRequirementsToml>> {
-        if self.ignore_managed {
+        if !crate::MANAGED_POLICY_ENABLED || self.ignore_managed {
             return Ok(None);
         }
         let mut layers = self.system.clone().into_iter().collect::<Vec<_>>();
@@ -43,7 +43,7 @@ pub async fn load_local_application_requirements(
     fs: &dyn ExecutorFileSystem,
     overrides: &LoaderOverrides,
 ) -> io::Result<LocalApplicationRequirements> {
-    if overrides.ignore_managed_requirements {
+    if !crate::MANAGED_POLICY_ENABLED || overrides.ignore_managed_requirements {
         return Ok(LocalApplicationRequirements {
             ignore_managed: true,
             ..Default::default()

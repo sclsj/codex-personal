@@ -74,7 +74,7 @@ console.log(`Retained test state: ${testHome}`);
 let pane;
 try {
   pane = tmux('new-session', '-d', '-P', '-F', '#{pane_id}', '-x', '120', '-y', '40',
-    '-s', session, '--', 'env', `CODEX_HOME=${testHome}`, `CODEX_SCROLLBACK_REFLOW=${mode}`,
+    '-s', session, '--', 'env', '-u', 'NO_COLOR', `CODEX_HOME=${testHome}`, `CODEX_SCROLLBACK_REFLOW=${mode}`,
     'OPENAI_API_KEY=local-dummy', 'TERM_PROGRAM=Apple_Terminal',
     '/bin/sh', '-c', 'printf "shell-prefix-sentinel\\n"; exec "$@"', '--', binary,
     '--no-daemon', '--no-alt-screen', '-C', testHome, 'Reply with the local test response.').trim();

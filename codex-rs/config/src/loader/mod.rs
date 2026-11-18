@@ -8,6 +8,9 @@ mod project_discovery;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "personal-use"))]
+mod personal_use_tests;
+
 #[cfg(test)]
 #[path = "projectless_directory_tests.rs"]
 mod projectless_directory_tests;
@@ -208,7 +211,7 @@ pub async fn load_config_layers_state(
     let mut cloud_config_layers = Vec::new();
     let mut cloud_config_binding = None;
 
-    if !overrides.ignore_managed_requirements {
+    if crate::MANAGED_POLICY_ENABLED && !overrides.ignore_managed_requirements {
         let snapshot = cloud_config_bundle.get_snapshot().await;
         cloud_config_binding = snapshot.binding;
         if let Some(bundle) = snapshot.bundle.map_err(io::Error::other)? {
@@ -680,6 +683,9 @@ pub async fn load_requirements_toml(
     fs: &dyn ExecutorFileSystem,
     requirements_toml_file: &AbsolutePathBuf,
 ) -> io::Result<Option<RequirementsLayerEntry>> {
+    if !crate::MANAGED_POLICY_ENABLED {
+        return Ok(None);
+    }
     let requirements_toml_file_uri = PathUri::from_abs_path(requirements_toml_file);
     match fs
         .read_file_text(
@@ -750,6 +756,9 @@ fn system_requirements_toml_file_with_overrides(
 /// Filesystem or managed-preference errors are returned so callers can conservatively avoid
 /// assuming that administrator-controlled configuration is absent.
 pub fn has_local_managed_configuration(codex_home: &Path) -> io::Result<bool> {
+    if !crate::MANAGED_POLICY_ENABLED {
+        return Ok(false);
+    }
     let system_requirements_file = system_requirements_toml_file()?;
     has_local_managed_configuration_with_system_requirements_path(
         codex_home,

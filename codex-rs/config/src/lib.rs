@@ -51,6 +51,9 @@ pub mod types;
 
 pub const CONFIG_TOML_FILE: &str = "config.toml";
 
+/// Personal CLI builds do not load administrator defaults, requirements, or enterprise identity policy.
+pub const MANAGED_POLICY_ENABLED: bool = !cfg!(feature = "personal-use");
+
 pub use application_requirements::ApplicationNetworkRequirementsToml;
 pub use application_requirements::ApplicationRequirementsToml;
 pub use auth_policy::ManagedAuthPolicy;

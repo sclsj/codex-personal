@@ -1202,6 +1202,11 @@ impl ChatWidget {
     }
 
     fn flush_active_cell(&mut self) {
+        // Stream previews are disposable viewport content, not history. The controller still owns their source and will commit it once during stream finalization.
+        if self.clear_active_stream_tail() {
+            self.request_redraw();
+            return;
+        }
         if let Some(active) = self.transcript.take_active_cell() {
             self.app_event_tx.send(AppEvent::InsertHistoryCell(active));
             self.request_pending_usage_output_insertion();

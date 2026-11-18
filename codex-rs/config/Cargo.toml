@@ -11,6 +11,9 @@ path = "examples/generate-proto.rs"
 [lints]
 workspace = true
 
+[features]
+personal-use = []
+
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
