@@ -56,6 +56,7 @@ pub(crate) enum StatusDetailsCapitalization {
 pub(crate) struct StatusIndicatorWidget {
     /// Animated header text (defaults to "Working").
     header: String,
+    pub(crate) agent_wait_header: Option<&'static str>,
     header_started_at: Instant,
     details: Option<String>,
     details_max_lines: usize,
@@ -98,6 +99,7 @@ impl StatusIndicatorWidget {
     ) -> Self {
         Self {
             header: String::from("Working"),
+            agent_wait_header: None,
             header_started_at: Instant::now(),
             details: None,
             details_max_lines: STATUS_DETAILS_DEFAULT_MAX_LINES,
@@ -246,6 +248,8 @@ impl StatusIndicator<'_> {
         let mut spans = Vec::with_capacity(5);
         if waiting {
             spans.push("Paused — waiting for usage reset".yellow().bold());
+        } else if let Some(header) = row.agent_wait_header {
+            spans.push(header.into());
         } else {
             if let Some(indicator) = activity_indicator(
                 Some(self.timer.last_resume_at),
@@ -315,7 +319,7 @@ impl StatusIndicator<'_> {
                     .map(|line| truncate_line_with_ellipsis_if_overflow(line, usize::from(width))),
                 );
             }
-        } else {
+        } else if row.agent_wait_header.is_none() {
             lines.extend(row.wrapped_details_lines(width));
         }
         lines
@@ -334,7 +338,7 @@ impl Renderable for StatusIndicator<'_> {
         if !self.timer.usage_limit_waiting()
             && (self.row.animations_enabled || self.timer.display_started_at.is_some())
         {
-            let interval_ms = if self.row.animations_enabled
+            let interval_ms = if self.row.agent_wait_header.is_none() && self.row.animations_enabled
                 && (self.row.effects.progress || self.row.effects.shimmer)
             {
                 32

@@ -592,6 +592,10 @@ impl ChatWidget {
         }
     }
 
+    pub(crate) fn set_agent_wait_header(&mut self, header: Option<&'static str>) {
+        self.bottom_pane.set_agent_wait_header(header);
+    }
+
     pub(crate) fn set_usage_limit_waiting(&mut self, waiting: bool) {
         self.usage_limit_waiting = waiting;
         self.bottom_pane.set_usage_limit_waiting(waiting);

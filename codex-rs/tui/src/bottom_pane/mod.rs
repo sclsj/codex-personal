@@ -729,6 +729,12 @@ impl BottomPane {
         self.status_timer.reset(elapsed);
     }
 
+    pub(crate) fn set_agent_wait_header(&mut self, header: Option<&'static str>) {
+        if let Some(row) = self.status.as_mut() {
+            row.agent_wait_header = header;
+        }
+    }
+
     pub(crate) fn set_usage_limit_waiting(&mut self, waiting: bool) {
         self.status_timer
             .set_usage_limit_waiting(waiting, Instant::now());

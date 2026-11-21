@@ -1418,6 +1418,8 @@ impl App {
     }
 
     fn render_chat_widget_frame(&mut self, tui: &mut tui::Tui, screen_size: Size) -> Result<Rect> {
+        let header = self.primary_agent_wait_header();
+        self.chat_widget.set_agent_wait_header(header);
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
         if tui.is_owned_screen() {

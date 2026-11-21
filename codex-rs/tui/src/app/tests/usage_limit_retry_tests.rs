@@ -111,3 +111,40 @@ async fn main_window_leaves_c_as_text_when_no_child_is_waiting() {
         .handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     assert_eq!(app.chat_widget.composer_text_with_pending(), "c");
 }
+
+#[tokio::test]
+async fn parent_agent_wait_header_tracks_child_quota_and_wait_completion() {
+    use codex_app_server_protocol::{CollabAgentTool, CollabAgentToolCallStatus, ItemCompletedNotification, ItemStartedNotification};
+    let mut app = make_test_app().await;
+    let root = ThreadId::new();
+    let child = ThreadId::new();
+    app.primary_thread_id = Some(root);
+    app.active_thread_id = Some(root);
+    app.agent_navigation.upsert(child, None, None, false);
+    app.agent_navigation.set_agent_path(child, Some("/root/worker".into()));
+    let parent = Arc::clone(&app.ensure_thread_channel(root).store);
+    let worker = Arc::clone(&app.ensure_thread_channel(child).store);
+    parent.lock().await.push_notification(turn_started_notification(root, "parent"));
+    worker.lock().await.push_notification(turn_started_notification(child, "child"));
+    worker.lock().await.push_notification(usage_warning(child, codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT));
+    assert_eq!(app.primary_agent_wait_header(), None);
+
+    let wait = |status| ThreadItemPayload::CollabAgentToolCall {
+        id: "wait".into(),
+        tool: CollabAgentTool::Wait,
+        status,
+        wait_outcome: None,
+        sender_thread_id: root.to_string(),
+        receiver_thread_ids: vec![],
+        prompt: None,
+        model: None,
+        reasoning_effort: None,
+        agents_states: HashMap::new(),
+    };
+    parent.lock().await.push_notification(ServerNotification::ItemStarted(ItemStartedNotification::new(root.to_string(), "parent".into(), wait(CollabAgentToolCallStatus::InProgress), 1)));
+    assert_eq!(app.primary_agent_wait_header(), Some("Agent paused — waiting for usage reset"));
+    worker.lock().await.push_notification(usage_warning(child, codex_protocol::protocol::USAGE_LIMIT_RETRY_NOTICE));
+    assert_eq!(app.primary_agent_wait_header(), Some("Waiting for agents"));
+    parent.lock().await.push_notification(ServerNotification::ItemCompleted(ItemCompletedNotification::new(root.to_string(), "parent".into(), wait(CollabAgentToolCallStatus::Completed), Some(1), 2)));
+    assert_eq!(app.primary_agent_wait_header(), None);
+}

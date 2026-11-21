@@ -3,6 +3,31 @@
 use super::*;
 
 impl App {
+    pub(super) fn primary_agent_wait_header(&self) -> Option<&'static str> {
+        let primary = self.primary_thread_id?;
+        if self.current_displayed_thread_id() != Some(primary) {
+            return None;
+        }
+        let store = self.thread_event_channels.get(&primary)?.store.try_lock().ok()?;
+        if store.agent_waits.is_empty() {
+            return None;
+        }
+        let paused = self.thread_event_channels.iter().any(|(id, channel)| {
+            let Some(agent) = self.agent_navigation.get(id) else { return false };
+            if *id == primary || agent.is_closed || !channel.store.try_lock().is_ok_and(|child| child.usage_limit_waiting) {
+                return false;
+            }
+            store.agent_waits.values().any(|targets| {
+                if targets.is_empty() {
+                    agent.agent_path.is_some() || self.agent_navigation.is_parent_owned(*id)
+                } else {
+                    targets.contains(&id.to_string())
+                }
+            })
+        });
+        Some(if paused { "Agent paused — waiting for usage reset" } else { "Waiting for agents" })
+    }
+
     pub(super) fn restore_usage_limit_wait_state(&mut self) {
         let Some(thread_id) = self.current_displayed_thread_id() else {
             return;

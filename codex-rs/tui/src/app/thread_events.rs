@@ -7,6 +7,7 @@
 
 use super::*;
 use std::borrow::Cow;
+use codex_app_server_protocol::{CollabAgentTool, CollabAgentToolCallStatus};
 
 #[derive(Debug, Clone)]
 pub(super) struct ThreadEventSnapshot {
@@ -103,6 +104,8 @@ pub(super) struct ThreadEventStore {
     pub(super) pending_interactive_replay: PendingInteractiveReplayState,
     pub(super) active_turn_id: Option<String>,
     pub(super) usage_limit_waiting: bool,
+    /// Pending wait call IDs and their recipients. Mailbox waits have no explicit recipients.
+    pub(super) agent_waits: HashMap<String, Vec<String>>,
     // Replay still needs the current turn's start after it falls out of the event buffer.
     pub(super) evicted_active_turn: Option<Box<Turn>>,
     // Retain the active item even if its start falls out of the bounded replay buffer.
@@ -156,6 +159,7 @@ impl ThreadEventStore {
             pending_interactive_replay: PendingInteractiveReplayState::default(),
             active_turn_id: None,
             usage_limit_waiting: false,
+            agent_waits: HashMap::new(),
             evicted_active_turn: None,
             active_reasoning_item: None,
             latest_turn_id: None,
@@ -211,13 +215,19 @@ impl ThreadEventStore {
         }
         self.recap_progress
             .merge(recap::RecapProgress::from_turns(&turns));
-        let active_turn_id = turns
-            .iter()
-            .rev()
-            .find(|turn| matches!(turn.status, TurnStatus::InProgress))
-            .map(|turn| turn.id.clone());
+        let active = turns.iter().rev().find(|turn| turn.status == TurnStatus::InProgress);
+        let active_turn_id = active.map(|turn| turn.id.clone());
         if self.active_turn_id != active_turn_id {
             self.usage_limit_waiting = false;
+            self.agent_waits.clear();
+        }
+        if let Some(turn) = active {
+            if turn.items_view == codex_app_server_protocol::TurnItemsView::Full {
+                self.agent_waits.clear();
+            }
+            for item in turn.item_payloads() {
+                self.note_agent_wait(item);
+            }
         }
         self.active_turn_id = active_turn_id;
         self.latest_turn_id = turns.last().map(|turn| turn.id.clone());
@@ -226,6 +236,7 @@ impl ThreadEventStore {
 
     pub(super) fn set_active_turn_id(&mut self, turn_id: String) {
         if self.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+            self.agent_waits.clear();
             self.usage_limit_waiting = false;
         }
         self.latest_turn_id = Some(turn_id.clone());
@@ -257,6 +268,9 @@ impl ThreadEventStore {
             ServerNotification::ItemCompleted(n) => Some((&n.turn_id, &n.item.payload)),
             _ => None,
         };
+        if let Some((turn_id, item)) = user_item && self.active_turn_id.as_ref() == Some(turn_id) {
+            self.note_agent_wait(item);
+        }
         if let Some((turn_id, ThreadItemPayload::UserMessage { content, .. })) = user_item
             && turn_id.len() <= 512
             && crate::chatwidget::realtime_delegation_input(content).is_some()
@@ -613,7 +627,18 @@ impl ThreadEventStore {
         self.active_turn_id.as_deref()
     }
 
+    fn note_agent_wait(&mut self, item: &ThreadItemPayload) {
+        if let ThreadItemPayload::CollabAgentToolCall { tool: CollabAgentTool::Wait, status, id, receiver_thread_ids, .. } = item {
+            if *status == CollabAgentToolCallStatus::InProgress {
+                self.agent_waits.insert(id.clone(), receiver_thread_ids.clone());
+            } else {
+                self.agent_waits.remove(id);
+            }
+        }
+    }
+
     pub(super) fn clear_active_turn_id(&mut self) {
+        self.agent_waits.clear();
         self.usage_limit_waiting = false;
         self.active_turn_id = None;
         self.evicted_active_turn = None;

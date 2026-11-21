@@ -1351,6 +1351,9 @@ impl App {
             self.agent_navigation.mark_stopped(thread_id);
         }
         if refresh_picker_status {
+            if self.current_displayed_thread_id() == self.primary_thread_id && Some(thread_id) != self.primary_thread_id {
+                self.chat_widget.request_redraw();
+            }
             self.replace_agent_picker_view(selected_picker_thread);
         }
 
