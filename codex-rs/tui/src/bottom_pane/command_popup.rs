@@ -37,7 +37,6 @@ pub(crate) struct CommandPopup {
     commands: Vec<CommandItem>,
     side_conversation_active: bool,
     state: ScrollState,
-    daybreak_command_description: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,7 +46,6 @@ pub(crate) struct CommandPopupFlags {
     pub(crate) plugins_command_enabled: bool,
     pub(crate) token_activity_command_enabled: bool,
     pub(crate) service_tier_commands_enabled: bool,
-    pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
     pub(crate) voice_command_enabled: bool,
     pub(crate) worktrees_enabled: bool,
@@ -63,7 +61,6 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
             plugins_command_enabled: value.plugins_command_enabled,
             token_activity_command_enabled: value.token_activity_command_enabled,
             service_tier_commands_enabled: value.service_tier_commands_enabled,
-            daybreak_command_description: value.daybreak_command_description,
             goal_command_enabled: value.goal_command_enabled,
             voice_command_enabled: value.voice_command_enabled,
             worktrees_enabled: value.worktrees_enabled,
@@ -99,7 +96,6 @@ impl CommandPopup {
             commands,
             side_conversation_active: flags.side_conversation_active,
             state: ScrollState::new(),
-            daybreak_command_description: flags.daybreak_command_description,
         }
     }
 
@@ -225,13 +221,7 @@ impl CommandPopup {
             .enumerate()
             .map(|(index, (item, indices))| {
                 let name = format!("/{}", item.command());
-                let description = if matches!(item, CommandItem::Builtin(SlashCommand::Daybreak)) {
-                    self.daybreak_command_description
-                        .unwrap_or(item.description())
-                } else {
-                    item.description()
-                }
-                .to_string();
+                let description = item.description().to_string();
                 let unavailable = self.is_unavailable(&item);
                 GenericDisplayRow {
                     name,
@@ -671,7 +661,6 @@ mod tests {
                 plugins_command_enabled: false,
                 token_activity_command_enabled: false,
                 service_tier_commands_enabled: false,
-                daybreak_command_description: None,
                 goal_command_enabled: false,
                 voice_command_enabled: false,
                 worktrees_enabled: true,

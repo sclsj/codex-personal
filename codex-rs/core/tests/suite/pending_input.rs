@@ -846,7 +846,7 @@ async fn plugin_wait_wakes_on_turn_input(
                 "type": "agent_message", "author": "/root/worker", "recipient": "/root",
                 "content": [{"type": "input_text", "text": "worker is done"}],
             }),
-            "Wait completed.",
+            "Received an agent message or completion notification.",
         )
     } else {
         (

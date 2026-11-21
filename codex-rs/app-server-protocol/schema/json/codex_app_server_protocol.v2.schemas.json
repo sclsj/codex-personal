@@ -5073,6 +5073,15 @@
       ],
       "type": "string"
     },
+    "CollabAgentWaitOutcome": {
+      "enum": [
+        "mailboxActivity",
+        "agentCompleted",
+        "timedOut",
+        "steered"
+      ],
+      "type": "string"
+    },
     "CollaborationMode": {
       "description": "Collaboration mode for a Codex session.",
       "properties": {
@@ -22049,6 +22058,17 @@
               ],
               "title": "CollabAgentToolCallThreadItemType",
               "type": "string"
+            },
+            "waitOutcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CollabAgentWaitOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The observed reason an agent wait ended; absent from older saved calls."
             }
           },
           "required": [

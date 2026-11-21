@@ -701,6 +701,13 @@ class CollabAgentToolCallStatus(Enum):
     interrupted = "interrupted"
 
 
+class CollabAgentWaitOutcome(Enum):
+    mailbox_activity = "mailboxActivity"
+    agent_completed = "agentCompleted"
+    timed_out = "timedOut"
+    steered = "steered"
+
+
 class ListFilesCommandAction(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11019,6 +11026,13 @@ class CollabAgentToolCallThreadItem(BaseModel):
     type: Annotated[
         Literal["collabAgentToolCall"], Field(title="CollabAgentToolCallThreadItemType")
     ]
+    wait_outcome: Annotated[
+        CollabAgentWaitOutcome | None,
+        Field(
+            alias="waitOutcome",
+            description="The observed reason an agent wait ended; absent from older saved calls.",
+        ),
+    ] = None
 
 
 class WebSearchThreadItem(BaseModel):

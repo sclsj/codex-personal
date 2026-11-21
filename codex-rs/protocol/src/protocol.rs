@@ -4864,6 +4864,10 @@ pub struct CollabWaitingEndEvent {
     pub sender_thread_id: ThreadId,
     /// ID of the waiting call.
     pub call_id: String,
+    /// The observed wake reason, when recorded by the agent wait tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wait_outcome: Option<crate::items::CollabAgentWaitOutcome>,
     #[serde(default)]
     pub completed_at_ms: i64,
     /// Optional receiver metadata paired with final statuses.

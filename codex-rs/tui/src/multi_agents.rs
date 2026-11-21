@@ -13,6 +13,7 @@ use codex_app_server_protocol::CollabAgentState;
 use codex_app_server_protocol::CollabAgentStatus;
 use codex_app_server_protocol::CollabAgentTool;
 use codex_app_server_protocol::CollabAgentToolCallStatus;
+use codex_app_server_protocol::CollabAgentWaitOutcome;
 use codex_app_server_protocol::SubAgentActivityKind;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_protocol::ThreadId;
@@ -229,6 +230,7 @@ pub(crate) fn tool_call_history_cell(
     let ThreadItemPayload::CollabAgentToolCall {
         tool,
         status,
+        wait_outcome,
         receiver_thread_ids,
         prompt,
         agents_states,
@@ -290,6 +292,7 @@ pub(crate) fn tool_call_history_cell(
                 Some(waiting_end(
                     receiver_thread_ids,
                     agents_states,
+                    *wait_outcome,
                     &mut agent_metadata,
                 ))
             }
@@ -437,8 +440,19 @@ fn waiting_begin(
 fn waiting_end(
     receiver_thread_ids: &[String],
     agents_states: &std::collections::HashMap<String, CollabAgentState>,
+    outcome: Option<CollabAgentWaitOutcome>,
     agent_metadata: &mut impl FnMut(ThreadId) -> AgentMetadata,
 ) -> PlainHistoryCell {
+    let title = match outcome {
+        Some(CollabAgentWaitOutcome::MailboxActivity) => Some("Agent update received"),
+        Some(CollabAgentWaitOutcome::TimedOut) => Some("Wait timed out"),
+        Some(CollabAgentWaitOutcome::Steered) => Some("Wait interrupted by new input"),
+        Some(CollabAgentWaitOutcome::AgentCompleted) if agents_states.is_empty() => Some("Agent completed"),
+        Some(CollabAgentWaitOutcome::AgentCompleted) | None => None,
+    };
+    if let Some(title) = title {
+        return collab_event(title_text(title), Vec::new());
+    }
     let details = wait_complete_lines(receiver_thread_ids, agents_states, agent_metadata);
     collab_event(title_text("Finished waiting"), details)
 }
@@ -615,19 +629,15 @@ fn wait_complete_lines(
     extras.sort_by_key(|entry| entry.0.to_string());
     entries.extend(extras);
 
-    if entries.is_empty() {
-        vec![Line::from(Span::from("No agents completed yet"))]
-    } else {
-        entries
-            .into_iter()
-            .map(|(thread_id, metadata, status)| {
-                let mut spans = agent_label_spans(agent_label(thread_id, &metadata));
-                spans.push(Span::from(": ").dim());
-                spans.extend(status_summary_spans(status));
-                spans.into()
-            })
-            .collect()
-    }
+    entries
+        .into_iter()
+        .map(|(thread_id, metadata, status)| {
+            let mut spans = agent_label_spans(agent_label(thread_id, &metadata));
+            spans.push(Span::from(": ").dim());
+            spans.extend(status_summary_spans(status));
+            spans.into()
+        })
+        .collect()
 }
 
 fn first_agent_state<'a>(
@@ -758,6 +768,7 @@ mod tests {
                 id: "call-spawn".to_string(),
                 tool: CollabAgentTool::SpawnAgent,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: Some("Compute 11! and reply with just the integer result.".to_string()),
@@ -778,6 +789,7 @@ mod tests {
                 id: "call-send".to_string(),
                 tool: CollabAgentTool::SendInput,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: Some("Please continue and return the answer only.".to_string()),
@@ -798,6 +810,7 @@ mod tests {
                 id: "call-wait".to_string(),
                 tool: CollabAgentTool::Wait,
                 status: CollabAgentToolCallStatus::InProgress,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: None,
@@ -815,6 +828,7 @@ mod tests {
                 id: "call-wait".to_string(),
                 tool: CollabAgentTool::Wait,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string(), bob_id.to_string()],
                 prompt: None,
@@ -841,6 +855,7 @@ mod tests {
                 id: "call-close".to_string(),
                 tool: CollabAgentTool::CloseAgent,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: None,
@@ -925,6 +940,7 @@ mod tests {
                 id: "call-spawn".to_string(),
                 tool: CollabAgentTool::SpawnAgent,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: Some(String::new()),
@@ -976,6 +992,7 @@ mod tests {
                 id: "call-resume".to_string(),
                 tool: CollabAgentTool::ResumeAgent,
                 status,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
                 prompt: None,

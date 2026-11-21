@@ -256,6 +256,7 @@ async fn buffered_tool_events_preserve_attribution_or_drop_it_on_queue_overflow(
                 id: "item".to_string(),
                 tool: CollabAgentTool::SendMessage,
                 status: CollabAgentToolCallStatus::Failed,
+                wait_outcome: None,
                 sender_thread_id: thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
                 prompt: None,

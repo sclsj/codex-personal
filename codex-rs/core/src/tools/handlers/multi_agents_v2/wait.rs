@@ -4,6 +4,7 @@ use crate::thread_input::subscribe_input_activity;
 use crate::thread_input::wait_for_activity;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
+use codex_protocol::items::CollabAgentWaitOutcome;
 use codex_tools::ToolSpec;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -79,6 +80,7 @@ impl Handler {
                     id: call_id.clone(),
                     tool: CollabAgentTool::Wait,
                     status: CollabAgentToolCallStatus::InProgress,
+                    wait_outcome: None,
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: Vec::new(),
                     receiver_agents: Vec::new(),
@@ -110,6 +112,11 @@ impl Handler {
                 },
             )],
         );
+        let wait_outcome = match outcome {
+            WaitOutcome::MailboxActivity => CollabAgentWaitOutcome::MailboxActivity,
+            WaitOutcome::Steered => CollabAgentWaitOutcome::Steered,
+            WaitOutcome::TimedOut => CollabAgentWaitOutcome::TimedOut,
+        };
         let result = WaitAgentResult::from_outcome(outcome, requested_timeout_ms, timeout_ms);
 
         session
@@ -119,6 +126,7 @@ impl Handler {
                     id: call_id,
                     tool: CollabAgentTool::Wait,
                     status: CollabAgentToolCallStatus::Completed,
+                    wait_outcome: Some(wait_outcome),
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: Vec::new(),
                     receiver_agents: Vec::new(),
@@ -159,7 +167,7 @@ impl WaitAgentResult {
         timeout_ms: i64,
     ) -> Self {
         let message = match outcome {
-            WaitOutcome::MailboxActivity => "Wait completed.",
+            WaitOutcome::MailboxActivity => "Received an agent message or completion notification.",
             WaitOutcome::Steered => "Wait interrupted by new input.",
             WaitOutcome::TimedOut => "Wait timed out.",
         };
@@ -191,5 +199,22 @@ impl ToolOutput for WaitAgentResult {
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
         tool_output_code_mode_result(self, "wait_agent")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_summaries_distinguish_mail_steering_and_timeout_without_changing_result_keys() {
+        for (outcome, message, timed_out) in [
+            (WaitOutcome::MailboxActivity, "Received an agent message or completion notification.", false),
+            (WaitOutcome::Steered, "Wait interrupted by new input.", false),
+            (WaitOutcome::TimedOut, "Wait timed out.", true),
+        ] {
+            let result = WaitAgentResult::from_outcome(outcome, Some(-1), -1);
+            assert_eq!(serde_json::to_value(result).expect("serialize wait result"), serde_json::json!({"message": message, "timed_out": timed_out}));
+        }
     }
 }

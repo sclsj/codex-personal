@@ -347,7 +347,7 @@ fn wait_agent_tool_v2_uses_timeout_only_summary_output() {
     assert!(!properties.contains_key("targets"));
     assert!(properties.contains_key("timeout_ms"));
     assert!(description.contains(
-        "Does not return the content; returns either a summary of which agents have updates (if any)"
+        "Returns a brief wake reason for mailbox activity, steered input, or timeout"
     ));
     assert_eq!(
         properties

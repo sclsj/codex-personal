@@ -878,82 +878,40 @@ async fn prefetch_rate_limits_is_gated_on_chatgpt_auth_provider() {
 }
 
 #[tokio::test]
-async fn rate_limit_warnings_emit_thresholds() {
-    let mut state = RateLimitWarningState::default();
-    let plan = None;
-    let mut warnings: Vec<String> = Vec::new();
-
-    warnings.extend(state.take_warnings(plan, Some(10.0), Some(10079), Some(55.0), Some(299)));
-    warnings.extend(state.take_warnings(plan, Some(55.0), Some(10081), Some(10.0), Some(299)));
-    warnings.extend(state.take_warnings(plan, Some(10.0), Some(10081), Some(80.0), Some(299)));
-    warnings.extend(state.take_warnings(plan, Some(80.0), Some(10081), Some(10.0), Some(299)));
-    warnings.extend(state.take_warnings(plan, Some(10.0), Some(10081), Some(95.0), Some(299)));
-    warnings.extend(state.take_warnings(plan, Some(95.0), Some(10079), Some(10.0), Some(299)));
-
-    assert_eq!(
-        warnings,
-        vec![
-            String::from(
-                "Heads up, you have less than 25% of your 5h limit left. Run /status for a breakdown."
-            ),
-            String::from(
-                "Heads up, you have less than 25% of your weekly limit left. Run /status for a breakdown.",
-            ),
-            String::from(
-                "Heads up, you have less than 5% of your 5h limit left. Run /status for a breakdown."
-            ),
-            String::from(
-                "Heads up, you have less than 5% of your weekly limit left. Run /status for a breakdown.",
-            ),
-        ],
-        "expected one warning per limit for the highest crossed threshold"
-    );
+async fn five_hour_and_weekly_usage_do_not_add_transcript_warnings() {
+    for plan_type in [None, Some(PlanType::Plus), Some(PlanType::Team), Some(PlanType::Pro)] {
+        for window_minutes in [299, 300, 301, 10079, 10080, 10081] {
+            let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5")).await;
+            for used_percent in [49, 50, 75, 90, 95] {
+                let mut usage = snapshot(f64::from(used_percent));
+                usage.plan_type = plan_type;
+                usage.primary.as_mut().unwrap().window_duration_mins = Some(window_minutes);
+                chat.on_rate_limit_snapshot(Some(usage.clone()));
+                chat.on_rolling_rate_limit_snapshot(usage);
+                assert!(drain_insert_history_transcript(&mut rx).is_empty(), "usage window {window_minutes} at {used_percent}% must stay out of transcript history");
+            }
+            assert!(!chat.rate_limit_snapshots_by_limit_id.is_empty(), "status surfaces still need account usage");
+        }
+    }
 }
 
 #[tokio::test]
-async fn rate_limit_usage_warnings_early_threshold_is_scoped_and_deduplicated() {
-    for (plan_type, window_minutes, should_warn_early) in [
-        (Some(PlanType::Plus), Some(300), true),
-        (Some(PlanType::Team), Some(299), true),
-        (Some(PlanType::Pro), Some(300), false),
-        (Some(PlanType::Business), Some(300), false),
-        (Some(PlanType::SelfServeBusinessProLite), Some(300), false),
-        (None, Some(300), false),
-        (Some(PlanType::Plus), Some(10080), false),
-        (Some(PlanType::Team), None, false),
-    ] {
-        let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5")).await;
-        let mut usage = snapshot(/*percent*/ 49.0);
-        usage.plan_type = plan_type;
-        usage.primary.as_mut().unwrap().window_duration_mins = window_minutes;
-        chat.on_rate_limit_snapshot(Some(usage.clone()));
-        assert!(drain_insert_history_transcript(&mut rx).is_empty());
+async fn sparse_rolling_usage_keeps_quiet_five_hour_and_weekly_window_metadata() {
+    let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5")).await;
+    let mut usage = snapshot(0.0);
+    usage.primary.as_mut().unwrap().window_duration_mins = Some(300);
+    usage.secondary = usage.primary.clone();
+    usage.secondary.as_mut().unwrap().window_duration_mins = Some(10080);
+    chat.on_rate_limit_snapshot(Some(usage.clone()));
+    usage.primary.as_mut().unwrap().used_percent = 95;
+    usage.secondary.as_mut().unwrap().used_percent = 95;
+    usage.primary.as_mut().unwrap().window_duration_mins = None;
+    usage.secondary.as_mut().unwrap().window_duration_mins = None;
 
-        // Rolling updates retain the plan learned from the account usage response.
-        usage.plan_type = None;
-        usage.primary.as_mut().unwrap().used_percent = 50;
-        chat.on_rolling_rate_limit_snapshot(usage.clone());
-        let warnings = drain_insert_history_transcript(&mut rx);
-        assert_eq!(!warnings.is_empty(), should_warn_early);
-        if should_warn_early {
-            insta::allow_duplicates! {
-                insta::assert_snapshot!(lines_to_single_string(&warnings.concat()), @r"
-                ⚠ Heads up, you have less than 50% of your 5h limit left. Run /status for a
-                  breakdown.
-                ");
-            }
-        }
+    chat.on_rolling_rate_limit_snapshot(usage);
 
-        chat.on_rolling_rate_limit_snapshot(usage.clone());
-        assert!(drain_insert_history_transcript(&mut rx).is_empty());
-        for used_percent in [75, 90, 95] {
-            usage.primary.as_mut().unwrap().used_percent = used_percent;
-            chat.on_rolling_rate_limit_snapshot(usage.clone());
-            assert_eq!(drain_insert_history_transcript(&mut rx).len(), 1);
-            chat.on_rolling_rate_limit_snapshot(usage.clone());
-            assert!(drain_insert_history_transcript(&mut rx).is_empty());
-        }
-    }
+    assert!(drain_insert_history_transcript(&mut rx).is_empty(), "missing rolling duration metadata must not turn quiet windows into generic warnings");
+    assert!(matches!(chat.rate_limit_switch_prompt, RateLimitSwitchPromptState::Pending));
 }
 
 #[tokio::test]

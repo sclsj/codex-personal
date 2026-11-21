@@ -1090,7 +1090,7 @@ goals = true
             .expect("unsupported Daybreak model should be added to history");
         insta::assert_snapshot!(
             lines_to_single_string(&error_cell.display_lines(/*width*/ 200)),
-            @"■ Daybreak support for model gpt-5.6-luna could not be confirmed by the connected server. Use /daybreak to turn it off, or choose a compatible model and server."
+            @"■ Daybreak support for model gpt-5.6-luna could not be confirmed by the connected server. Set daybreak = false in your configuration, or choose a compatible model and server."
         );
         app.chat_widget.set_daybreak_enabled(/*enabled*/ false);
 

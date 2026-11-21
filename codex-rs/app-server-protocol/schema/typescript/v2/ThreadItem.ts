@@ -15,6 +15,7 @@ import type { AsyncUserInputQuestion } from "./AsyncUserInputQuestion";
 import type { CollabAgentState } from "./CollabAgentState";
 import type { CollabAgentTool } from "./CollabAgentTool";
 import type { CollabAgentToolCallStatus } from "./CollabAgentToolCallStatus";
+import type { CollabAgentWaitOutcome } from "./CollabAgentWaitOutcome";
 import type { CommandAction } from "./CommandAction";
 import type { CommandExecutionSource } from "./CommandExecutionSource";
 import type { CommandExecutionStatus } from "./CommandExecutionStatus";
@@ -110,6 +111,10 @@ tool: CollabAgentTool,
  * Current status of the collab tool call.
  */
 status: CollabAgentToolCallStatus,
+/**
+ * The observed reason an agent wait ended; absent from older saved calls.
+ */
+waitOutcome?: CollabAgentWaitOutcome,
 /**
  * Thread ID of the agent issuing the collab request.
  */

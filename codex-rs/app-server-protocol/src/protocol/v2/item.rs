@@ -33,6 +33,7 @@ use codex_protocol::items::AgentMessageModeration as CoreAgentMessageModeration;
 pub use codex_protocol::items::AsyncUserInputQuestion;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
+use codex_protocol::items::CollabAgentWaitOutcome as CoreCollabAgentWaitOutcome;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
 pub use codex_protocol::items::McpAppDisplayMode;
@@ -463,6 +464,10 @@ pub enum ThreadItemPayload {
         tool: CollabAgentTool,
         /// Current status of the collab tool call.
         status: CollabAgentToolCallStatus,
+        /// The observed reason an agent wait ended; absent from older saved calls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        wait_outcome: Option<CollabAgentWaitOutcome>,
         /// Thread ID of the agent issuing the collab request.
         sender_thread_id: String,
         /// Thread ID of the receiving agent, when applicable. In case of spawn operation,
@@ -1052,6 +1057,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 id: call.id,
                 tool: call.tool.into(),
                 status: call.status.into(),
+                wait_outcome: call.wait_outcome.map(Into::into),
                 sender_thread_id: call.sender_thread_id.to_string(),
                 receiver_thread_ids: call
                     .receiver_thread_ids
@@ -1318,6 +1324,27 @@ pub enum CollabAgentToolCallStatus {
     Completed,
     Failed,
     Interrupted,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum CollabAgentWaitOutcome {
+    MailboxActivity,
+    AgentCompleted,
+    TimedOut,
+    Steered,
+}
+
+impl From<CoreCollabAgentWaitOutcome> for CollabAgentWaitOutcome {
+    fn from(value: CoreCollabAgentWaitOutcome) -> Self {
+        match value {
+            CoreCollabAgentWaitOutcome::MailboxActivity => Self::MailboxActivity,
+            CoreCollabAgentWaitOutcome::AgentCompleted => Self::AgentCompleted,
+            CoreCollabAgentWaitOutcome::TimedOut => Self::TimedOut,
+            CoreCollabAgentWaitOutcome::Steered => Self::Steered,
+        }
+    }
 }
 
 impl From<CoreCollabAgentTool> for CollabAgentTool {

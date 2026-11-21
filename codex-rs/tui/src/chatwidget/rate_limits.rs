@@ -20,6 +20,10 @@ const RATE_LIMIT_WARNING_THRESHOLDS: [f64; 4] = [50.0, 75.0, 90.0, 95.0];
 const PRIMARY_LIMIT_FALLBACK_LABEL: &str = "usage";
 const SECONDARY_LIMIT_FALLBACK_LABEL: &str = "secondary usage";
 
+fn should_emit_rate_limit_warning(window_minutes: Option<i64>) -> bool {
+    !window_minutes.is_some_and(|minutes| is_approximate_window(minutes, 5 * 60) || is_approximate_window(minutes, 7 * 24 * 60))
+}
+
 #[derive(Default)]
 pub(super) struct RateLimitWarningState {
     pub(super) secondary_index: usize,
@@ -60,7 +64,7 @@ impl RateLimitWarningState {
                 }
                 self.secondary_index += 1;
             }
-            if let Some(threshold) = highest_secondary {
+            if let Some(threshold) = highest_secondary && should_emit_rate_limit_warning(secondary_window_minutes) {
                 let limit_label =
                     limit_label_for_window(secondary_window_minutes, /*is_secondary*/ true);
                 let remaining_percent = 100.0 - threshold;
@@ -86,7 +90,7 @@ impl RateLimitWarningState {
                 }
                 self.primary_index += 1;
             }
-            if let Some(threshold) = highest_primary {
+            if let Some(threshold) = highest_primary && should_emit_rate_limit_warning(primary_window_minutes) {
                 let limit_label =
                     limit_label_for_window(primary_window_minutes, /*is_secondary*/ false);
                 let remaining_percent = 100.0 - threshold;
@@ -349,6 +353,10 @@ impl ChatWidget {
             }
             let should_warn_about_rate_limit_usage = is_codex_limit && !has_workspace_credits;
             let warnings = if should_warn_about_rate_limit_usage {
+                let cached = match source {
+                    RateLimitSnapshotSource::RollingUpdate => self.rate_limit_snapshots_by_limit_id.get(&limit_id),
+                    RateLimitSnapshotSource::AccountUsage => None,
+                };
                 self.rate_limit_warnings.take_warnings(
                     self.plan_type,
                     snapshot
@@ -358,7 +366,8 @@ impl ChatWidget {
                     snapshot
                         .secondary
                         .as_ref()
-                        .and_then(|window| window.window_duration_mins),
+                        .and_then(|window| window.window_duration_mins)
+                        .or_else(|| cached.and_then(|display| display.secondary.as_ref()).and_then(|window| window.window_minutes)),
                     snapshot
                         .primary
                         .as_ref()
@@ -366,7 +375,8 @@ impl ChatWidget {
                     snapshot
                         .primary
                         .as_ref()
-                        .and_then(|window| window.window_duration_mins),
+                        .and_then(|window| window.window_duration_mins)
+                        .or_else(|| cached.and_then(|display| display.primary.as_ref()).and_then(|window| window.window_minutes)),
                 )
             } else {
                 vec![]

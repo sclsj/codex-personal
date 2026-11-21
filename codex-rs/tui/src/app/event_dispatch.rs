@@ -2964,7 +2964,7 @@ impl App {
                     && Box::pin(self.persist_daybreak_selection(app_server, thread_id, /*enabled*/ false)).await
                 {
                     self.chat_widget.add_info_message(
-                        format!("Daybreak has been turned off for new turns because it is not available for {model} with your current account and server. Prior cybersecurity context in this thread may cause a refusal. You can switch back to a model where you have Daybreak access and use /daybreak to re-enable it."),
+                        format!("Daybreak has been turned off for new turns because it is not available for {model} with your current account and server. Prior cybersecurity context in this thread may cause a refusal."),
                         /*hint*/ None,
                     );
                 }

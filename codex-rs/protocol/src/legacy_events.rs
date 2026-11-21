@@ -400,6 +400,7 @@ impl CollabAgentToolCallItem {
             CollabAgentTool::Wait => Some(EventMsg::CollabWaitingEnd(CollabWaitingEndEvent {
                 sender_thread_id: self.sender_thread_id,
                 call_id: self.id.clone(),
+                wait_outcome: self.wait_outcome,
                 completed_at_ms,
                 agent_statuses: self
                     .receiver_agents

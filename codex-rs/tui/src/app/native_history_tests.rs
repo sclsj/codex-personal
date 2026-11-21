@@ -6,7 +6,7 @@ use codex_app_server_protocol::DynamicToolCallStatus;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn quota_warnings_are_emitted_once_and_survive_native_replay() -> Result<()> {
+async fn quiet_quota_windows_do_not_add_warnings_to_native_replay() -> Result<()> {
     for initial_replay in [false, true] {
         let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -17,10 +17,10 @@ async fn quota_warnings_are_emitted_once_and_survive_native_replay() -> Result<(
             &mut tui,
             Box::new(history_cell::new_warning_event("Hidden diagnostic".into())),
         );
-        let quota: codex_app_server_protocol::RateLimitSnapshot =
-            serde_json::from_value(serde_json::json!({
-                "primary": {"usedPercent": 80, "windowDurationMins": 300},
-            }))?;
+        let quota: codex_app_server_protocol::RateLimitSnapshot = serde_json::from_value(serde_json::json!({
+            "primary": {"usedPercent": 95, "windowDurationMins": 300},
+            "secondary": {"usedPercent": 95, "windowDurationMins": 10080},
+        }))?;
         for _ in 0..2 {
             app.chat_widget.on_rate_limit_snapshot(Some(quota.clone()));
             while let Ok(event) = events.try_recv() {
@@ -31,16 +31,14 @@ async fn quota_warnings_are_emitted_once_and_survive_native_replay() -> Result<(
         }
         app.finish_initial_history_replay_buffer(&mut tui);
         let inserted = tui.pending_history_lines_for_test();
-        insta::allow_duplicates! {
-            insta::assert_snapshot!("native_quota_warning", inserted.iter().map(|line| line.line.to_string()).collect::<Vec<_>>().join("\n"));
-        }
+        assert!(inserted.is_empty(), "five-hour and weekly quota notices must not enter terminal history");
         assert_eq!(
             app.render_transcript_lines_for_reflow(/*width*/ 80).lines,
             inserted
         );
         app.flush_native_history(&mut tui);
         assert_eq!(tui.pending_history_lines_for_test(), inserted);
-        assert_eq!(history_cell::warning_count(&app.transcript_cells), 2);
+        assert_eq!(history_cell::warning_count(&app.transcript_cells), 1, "unrelated diagnostics remain retained");
     }
     Ok(())
 }

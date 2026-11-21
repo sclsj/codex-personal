@@ -31,7 +31,7 @@ pub(crate) fn program_for_turn(
         programs
             .daybreak()
             .map(Some)
-            .ok_or_else(|| format!("Daybreak support for model {model} could not be confirmed by the connected server. Use /daybreak to turn it off, or choose a compatible model and server."))
+            .ok_or_else(|| format!("Daybreak support for model {model} could not be confirmed by the connected server. Set daybreak = false in your configuration, or choose a compatible model and server."))
     } else {
         Ok(programs.standard())
     }

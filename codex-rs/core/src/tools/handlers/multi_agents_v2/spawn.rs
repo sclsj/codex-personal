@@ -73,6 +73,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     id: call_id,
                     tool: CollabAgentTool::SpawnAgent,
                     status,
+                    wait_outcome: None,
                     sender_thread_id,
                     receiver_thread_ids,
                     receiver_agents: Vec::new(),

@@ -1101,6 +1101,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::SpawnAgent,
             status: CollabAgentToolCallStatus::InProgress,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: Vec::new(),
             prompt: Some(payload.prompt.clone()),
@@ -1137,6 +1138,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::SpawnAgent,
             status,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids,
             prompt: Some(payload.prompt.clone()),
@@ -1156,6 +1158,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::SendInput,
             status: CollabAgentToolCallStatus::InProgress,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![payload.receiver_thread_id.to_string()],
             prompt: Some(payload.prompt.clone()),
@@ -1181,6 +1184,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::SendInput,
             status,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![receiver_id.clone()],
             prompt: Some(payload.prompt.clone()),
@@ -1216,6 +1220,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::Wait,
             status: CollabAgentToolCallStatus::InProgress,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: payload
                 .receiver_thread_ids
@@ -1256,6 +1261,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::Wait,
             status,
+            wait_outcome: payload.wait_outcome.map(Into::into),
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids,
             prompt: None,
@@ -1275,6 +1281,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::CloseAgent,
             status: CollabAgentToolCallStatus::InProgress,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![payload.receiver_thread_id.to_string()],
             prompt: None,
@@ -1302,6 +1309,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::CloseAgent,
             status,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![receiver_id],
             prompt: None,
@@ -1321,6 +1329,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::ResumeAgent,
             status: CollabAgentToolCallStatus::InProgress,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![payload.receiver_thread_id.to_string()],
             prompt: None,
@@ -1351,6 +1360,7 @@ impl ThreadHistoryBuilder {
             id: payload.call_id.clone(),
             tool: CollabAgentTool::ResumeAgent,
             status,
+            wait_outcome: None,
             sender_thread_id: payload.sender_thread_id.to_string(),
             receiver_thread_ids: vec![receiver_id],
             prompt: None,
@@ -2024,6 +2034,7 @@ impl From<&PendingTurn> for Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::protocol::v2::AgentMessageDelivery;
     use crate::protocol::v2::AsyncUserInputQuestion;
     use crate::protocol::v2::CommandExecutionSource;
@@ -2078,6 +2089,52 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[test]
+    fn agent_wait_wake_reason_survives_core_legacy_notifications_and_saved_history() {
+        use codex_protocol::items::CollabAgentToolCallItem;
+        use codex_protocol::items::CollabAgentWaitOutcome as CoreWaitOutcome;
+        use codex_protocol::protocol::HasLegacyEvent;
+
+        for outcome in [None, Some(CoreWaitOutcome::MailboxActivity), Some(CoreWaitOutcome::AgentCompleted), Some(CoreWaitOutcome::TimedOut), Some(CoreWaitOutcome::Steered)] {
+            let completion = ItemCompletedEvent {
+                thread_id: ThreadId::new(),
+                turn_id: "turn-wait".into(),
+                item: CoreTurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
+                    id: "wait-outcome".into(),
+                    tool: codex_protocol::items::CollabAgentTool::Wait,
+                    status: codex_protocol::items::CollabAgentToolCallStatus::Completed,
+                    wait_outcome: outcome,
+                    sender_thread_id: ThreadId::new(),
+                    receiver_thread_ids: Vec::new(),
+                    receiver_agents: Vec::new(),
+                    prompt: None,
+                    model: None,
+                    reasoning_effort: None,
+                    agents_states: HashMap::new(),
+                }),
+                content_token_count: None,
+                started_at_ms: Some(100),
+                completed_at_ms: 200,
+            };
+            let expected = ThreadItemPayload::from(completion.item.clone());
+            let legacy = completion.as_legacy_events(false).pop().expect("legacy wait completion");
+            let wire = serde_json::to_string(&legacy).expect("serialize persisted event");
+            let saved: EventMsg = serde_json::from_str(&wire).expect("reload persisted event");
+            let notification = crate::protocol::event_mapping::item_event_to_server_notification(saved.clone(), "thread-wait", "turn-wait");
+            let crate::ServerNotification::ItemCompleted(notification) = notification else { panic!("expected wait completion notification") };
+            assert_eq!(notification.item.payload, expected);
+
+            let turns = build_turns_from_rollout_items(&[
+                RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent { message: "wait for agents".into(), ..Default::default() })),
+                RolloutItem::EventMsg(saved),
+            ]);
+            assert_eq!(turns[0].items.last().expect("saved wait item").payload, expected);
+            if outcome.is_none() {
+                assert!(!wire.contains("wait_outcome"), "older events must remain compatible without an invented wake reason");
+            }
+        }
+    }
 
     fn indexed_sleep_item(id: &str, duration_ms: u64) -> ThreadItemPayload {
         ThreadItemPayload::Sleep(CoreSleepItem {
@@ -5123,6 +5180,7 @@ mod tests {
                 id: "resume-1".into(),
                 tool: CollabAgentTool::ResumeAgent,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: "00000000-0000-0000-0000-000000000001".into(),
                 receiver_thread_ids: vec!["00000000-0000-0000-0000-000000000002".into()],
                 prompt: None,
@@ -5183,6 +5241,7 @@ mod tests {
                 id: "spawn-1".into(),
                 tool: CollabAgentTool::SpawnAgent,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: "00000000-0000-0000-0000-000000000001".into(),
                 receiver_thread_ids: vec!["00000000-0000-0000-0000-000000000002".into()],
                 prompt: Some("inspect the repo".into()),
@@ -5255,6 +5314,7 @@ mod tests {
                 id: "send-1".into(),
                 tool: CollabAgentTool::SendInput,
                 status: CollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender.to_string(),
                 receiver_thread_ids: vec![receiver.to_string()],
                 prompt: Some("new task".into()),

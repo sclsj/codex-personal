@@ -365,11 +365,25 @@ pub enum CollabAgentToolCallStatus {
     Interrupted,
 }
 
+/// The observed reason an agent wait ended; absent from older saved calls.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabAgentWaitOutcome {
+    /// Agent mail arrived, including completion notifications delivered through the mailbox.
+    MailboxActivity,
+    AgentCompleted,
+    TimedOut,
+    Steered,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 pub struct CollabAgentToolCallItem {
     pub id: String,
     pub tool: CollabAgentTool,
     pub status: CollabAgentToolCallStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wait_outcome: Option<CollabAgentWaitOutcome>,
     pub sender_thread_id: ThreadId,
     #[serde(default)]
     pub receiver_thread_ids: Vec<ThreadId>,

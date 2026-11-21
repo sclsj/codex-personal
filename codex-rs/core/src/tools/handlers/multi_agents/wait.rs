@@ -6,6 +6,7 @@ use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v1;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::items::CollabAgentWaitOutcome;
 use codex_tools::ToolSpec;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -110,6 +111,7 @@ impl Handler {
                     id: call_id.clone(),
                     tool: CollabAgentTool::Wait,
                     status: CollabAgentToolCallStatus::InProgress,
+                    wait_outcome: None,
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: receiver_thread_ids.clone(),
                     receiver_agents: receiver_agents.clone(),
@@ -155,6 +157,7 @@ impl Handler {
                                 id: call_id.clone(),
                                 tool: CollabAgentTool::Wait,
                                 status: wait_tool_call_status(&statuses),
+                                wait_outcome: None,
                                 sender_thread_id: session.thread_id,
                                 receiver_thread_ids: statuses.keys().copied().collect(),
                                 receiver_agents: wait_receiver_agents(&statuses, &receiver_agents),
@@ -234,6 +237,7 @@ impl Handler {
                     id: call_id,
                     tool: CollabAgentTool::Wait,
                     status: wait_tool_call_status(&statuses_by_id),
+                    wait_outcome: Some(if timed_out { CollabAgentWaitOutcome::TimedOut } else { CollabAgentWaitOutcome::AgentCompleted }),
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: statuses_by_id.keys().copied().collect(),
                     receiver_agents: wait_receiver_agents(&statuses_by_id, &receiver_agents),

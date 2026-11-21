@@ -3066,7 +3066,7 @@ async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument(timeout_ms: i64
     assert_eq!(
         result,
         crate::tools::handlers::multi_agents_v2::wait::WaitAgentResult {
-            message: "Wait completed.".to_string(),
+            message: "Received an agent message or completion notification.".to_string(),
             timed_out: false,
         }
     );
@@ -3569,7 +3569,7 @@ async fn multi_agent_v2_wait_agent_returns_summary_for_mailbox_activity() {
     assert_eq!(
         result,
         crate::tools::handlers::multi_agents_v2::wait::WaitAgentResult {
-            message: "Wait completed.".to_string(),
+            message: "Received an agent message or completion notification.".to_string(),
             timed_out: false,
         }
     );
@@ -3654,7 +3654,7 @@ async fn multi_agent_v2_wait_agent_returns_for_already_queued_mail() {
     assert_eq!(
         result,
         crate::tools::handlers::multi_agents_v2::wait::WaitAgentResult {
-            message: "Wait completed.".to_string(),
+            message: "Received an agent message or completion notification.".to_string(),
             timed_out: false,
         }
     );
@@ -3749,7 +3749,7 @@ async fn multi_agent_v2_wait_agent_wakes_on_any_mailbox_notification() {
     assert_eq!(
         result,
         crate::tools::handlers::multi_agents_v2::wait::WaitAgentResult {
-            message: "Wait completed.".to_string(),
+            message: "Received an agent message or completion notification.".to_string(),
             timed_out: false,
         }
     );
@@ -3841,7 +3841,7 @@ async fn multi_agent_v2_wait_agent_does_not_return_completed_content() {
     assert_eq!(
         result,
         crate::tools::handlers::multi_agents_v2::wait::WaitAgentResult {
-            message: "Wait completed.".to_string(),
+            message: "Received an agent message or completion notification.".to_string(),
             timed_out: false,
         }
     );

@@ -8,6 +8,41 @@ use pretty_assertions::assert_eq;
 
 const SAFETY_BUFFERING_HEADER_TEXT: &str = "Giving this request a little extra thought";
 
+#[tokio::test]
+async fn agent_wait_wake_reason_is_compact_and_survives_live_and_saved_item_replay() {
+    use codex_app_server_protocol::CollabAgentWaitOutcome;
+
+    for replay in [None, Some(ReplayKind::ThreadSnapshot)] {
+        for (outcome, expected) in [
+            (Some(CollabAgentWaitOutcome::MailboxActivity), "• Agent update received"),
+            (Some(CollabAgentWaitOutcome::TimedOut), "• Wait timed out"),
+            (Some(CollabAgentWaitOutcome::Steered), "• Wait interrupted by new input"),
+            (Some(CollabAgentWaitOutcome::AgentCompleted), "• Agent completed"),
+            (None, "• Finished waiting"),
+        ] {
+            let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+            let item = AppServerThreadItemPayload::CollabAgentToolCall {
+                id: "wait-wake-reason".into(),
+                tool: AppServerCollabAgentTool::Wait,
+                status: AppServerCollabAgentToolCallStatus::Completed,
+                wait_outcome: outcome,
+                sender_thread_id: ThreadId::new().to_string(),
+                receiver_thread_ids: Vec::new(),
+                prompt: None,
+                model: None,
+                reasoning_effort: None,
+                agents_states: HashMap::new(),
+            };
+            let stored = serde_json::to_string(&item).expect("serialize saved wait item");
+            let item = serde_json::from_str(&stored).expect("reload saved wait item");
+            chat.handle_server_notification(ServerNotification::ItemCompleted(ItemCompletedNotification::new("thread-1".into(), "turn-1".into(), item, None, 0)), replay);
+
+            let text = drain_insert_history(&mut rx).into_iter().map(|lines| lines_to_single_string(&lines)).collect::<Vec<_>>().join("\n");
+            assert_eq!(text.trim(), expected, "wait outcome {outcome:?}, replay {replay:?}");
+        }
+    }
+}
+
 fn thread_settings_for_test(
     model: &str,
     thread_id: ThreadId,
@@ -173,7 +208,7 @@ async fn session_and_settings_sync_server_provider_id() {
     assert!(chat.daybreak_account_eligible());
     chat.bottom_pane
         .set_composer_text("/daybreak".to_string(), Vec::new(), Vec::new());
-    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("broader access"));
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("broader access"));
 
     chat.config.config_layer_stack = chat
         .config
@@ -207,7 +242,7 @@ async fn session_and_settings_sync_server_provider_id() {
         /*replay_kind*/ None,
     );
     assert!(chat.daybreak_account_eligible());
-    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("broader access"));
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("broader access"));
 }
 
 fn start_safety_buffering_test_turn(
@@ -805,6 +840,7 @@ async fn collab_spawn_end_shows_requested_model_and_effort() {
                 id: "call-spawn".to_string(),
                 tool: AppServerCollabAgentTool::SpawnAgent,
                 status: AppServerCollabAgentToolCallStatus::InProgress,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
                 prompt: Some("Explore the repo".to_string()),
@@ -824,6 +860,7 @@ async fn collab_spawn_end_shows_requested_model_and_effort() {
                 id: "call-spawn".to_string(),
                 tool: AppServerCollabAgentTool::SpawnAgent,
                 status: AppServerCollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![spawned_thread_id.to_string()],
                 prompt: Some("Explore the repo".to_string()),
@@ -1528,6 +1565,7 @@ async fn live_app_server_collab_wait_items_render_history() {
                 id: "wait-1".to_string(),
                 tool: AppServerCollabAgentTool::Wait,
                 status: AppServerCollabAgentToolCallStatus::InProgress,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![
                     receiver_thread_id.to_string(),
@@ -1551,6 +1589,7 @@ async fn live_app_server_collab_wait_items_render_history() {
                 id: "wait-1".to_string(),
                 tool: AppServerCollabAgentTool::Wait,
                 status: AppServerCollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![
                     receiver_thread_id.to_string(),
@@ -1606,6 +1645,7 @@ async fn live_app_server_collab_spawn_completed_renders_requested_model_and_effo
                 id: "spawn-1".to_string(),
                 tool: AppServerCollabAgentTool::SpawnAgent,
                 status: AppServerCollabAgentToolCallStatus::InProgress,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
                 prompt: Some("Explore the repo".to_string()),
@@ -1626,6 +1666,7 @@ async fn live_app_server_collab_spawn_completed_renders_requested_model_and_effo
                 id: "spawn-1".to_string(),
                 tool: AppServerCollabAgentTool::SpawnAgent,
                 status: AppServerCollabAgentToolCallStatus::Completed,
+                wait_outcome: None,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![spawned_thread_id.to_string()],
                 prompt: Some("Explore the repo".to_string()),

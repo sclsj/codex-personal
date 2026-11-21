@@ -530,6 +530,7 @@ async fn turn_event_counts_completed_tool_items() {
             id: "collab-1".to_string(),
             tool: CollabAgentTool::SpawnAgent,
             status: CollabAgentToolCallStatus::Completed,
+            wait_outcome: None,
             sender_thread_id: "thread-2".to_string(),
             receiver_thread_ids: vec!["thread-child".to_string()],
             prompt: Some("help".to_string()),
