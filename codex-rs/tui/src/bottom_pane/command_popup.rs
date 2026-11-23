@@ -514,23 +514,12 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    fn app_command_popup_snapshot() {
+    fn desktop_app_command_is_hidden_from_popup_and_lookup() {
         let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new());
         popup.on_composer_text_change("/app".to_string());
-
-        let width = 72;
-        let area = Rect::new(
-            /*x*/ 0,
-            /*y*/ 0,
-            width,
-            popup.calculate_required_height(width),
-        );
-        let mut buf = Buffer::empty(area);
-        popup.render_ref(area, &mut buf);
-
-        insta::assert_snapshot!("command_popup_app", format!("{buf:?}"));
+        assert!(popup.filtered_items().iter().all(|item| !matches!(item, CommandItem::Builtin(SlashCommand::App))));
+        assert!(super::super::slash_commands::find_builtin_command("app", Default::default()).is_none());
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
