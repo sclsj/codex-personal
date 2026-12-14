@@ -4,6 +4,8 @@ version: 2
 updates:
   - package-ecosystem: bun
     directory: .github/actions/codex
+    # Personal fork: disable scheduled version PRs; security updates remain independent.
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     cooldown:
@@ -12,24 +14,32 @@ updates:
     directories:
       - codex-rs
       - codex-rs/*
+    # Personal fork: disable scheduled version PRs; security updates remain independent.
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
   - package-ecosystem: docker
     directory: codex-cli
+    # Personal fork: disable scheduled version PRs; security updates remain independent.
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
   - package-ecosystem: github-actions
     directory: /
+    # Personal fork: disable scheduled version PRs; security updates remain independent.
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
   - package-ecosystem: rust-toolchain
     directory: codex-rs
+    # Personal fork: disable scheduled version PRs; security updates remain independent.
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     cooldown:
