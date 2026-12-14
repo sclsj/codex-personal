@@ -32,6 +32,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       RUST_TEST_THREADS: "2"
+      # Match upstream rust-ci.yml; debug async test futures need a larger stack.
+      RUST_MIN_STACK: "8388608"
       INSTA_UPDATE: "no"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       TERM: xterm-256color
@@ -216,6 +218,7 @@ jobs:
           status=0
           for mode in visible append; do
             for scenario in steady resize reconcile resize-reconcile popup; do
+              echo "Native scrollback: $mode / $scenario"
               node tui/tests/native_scrollback_review.mjs "$binary" "$scenario" "$mode" || status=1
             done
             node tui/tests/native_prompt_revert.mjs "$binary" "$mode" || status=1
@@ -236,6 +239,29 @@ jobs:
             node tui/tests/resize_smoke.mjs "$binary" "$mode" --long-draft || status=1
           done
           exit "$status"
+
+      - name: Collect synthetic native terminal evidence
+        if: ${{ !cancelled() && steps.terminal.outcome == 'success' }}
+        run: |
+          evidence="$RUNNER_TEMP/personal-terminal-evidence"
+          mkdir -p "$evidence"
+          for dir in "${TMPDIR:-/tmp}"/codex-native-review-*; do
+            [ -d "$dir" ] || continue
+            dest="$evidence/$(basename "$dir")"
+            mkdir -p "$dest"
+            for file in prefix-visible.txt final-visible.txt final-history.txt last-visible.txt results.json; do
+              [ ! -f "$dir/$file" ] || cp "$dir/$file" "$dest/"
+            done
+          done
+
+      - name: Upload synthetic native terminal evidence
+        if: ${{ !cancelled() && steps.terminal.outcome == 'success' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: personal-terminal-evidence
+          path: ${{ runner.temp }}/personal-terminal-evidence/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload package and checksum
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
