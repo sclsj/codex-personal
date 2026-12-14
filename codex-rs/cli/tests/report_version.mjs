@@ -63,7 +63,8 @@ const base = 'http://127.0.0.1:' + server.address().port;
 const configure = version => writeFileSync(join(home, 'config.toml'), [
   'cli_auth_credentials_store = "file"',
   'chatgpt_base_url = "' + base + '/backend-api"',
-  'openai_base_url = "' + base + '/backend-api/codex"',
+  // The loopback server implements the provider API, without ChatGPT workspace routing.
+  'openai_base_url = "' + base + '/v1"',
   ...(version ? ['openai_client_version = "' + version + '"'] : []),
   '[analytics]', 'enabled = false',
 ].join('\n'));
@@ -96,6 +97,7 @@ try {
   await checkCatalog('0.177.4', '--report-version', '0.177.4');
   assert.match(await run('--report-version', '0.177.4', 'exec', '--skip-git-repo-check',
     '--ephemeral', '-m', astra.slug, '-c', 'model_reasoning_effort="max"', 'version test'), /VERSION_OK/);
+  assert(inference.some(r => r.transport === 'ws'), 'missing WebSocket handshake');
   assert(inference.some(r => r.transport === 'http'), 'missing Responses request');
   for (const request of inference) {
     assert.equal(request.version, '0.177.4');
