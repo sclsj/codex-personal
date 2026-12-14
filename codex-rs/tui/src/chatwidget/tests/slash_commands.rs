@@ -3182,6 +3182,7 @@ async fn active_slash_fork_captures_the_boundary_before_the_current_prompt() {
                 }
             })
             .expect("fork request while the task is active");
+        assert_eq!(chat.bottom_pane.composer_text(), "");
         assert!(chat.turn_lifecycle.agent_turn_running);
         assert!(chat.usage_limit_waiting);
         assert!(ops.try_recv().is_err());

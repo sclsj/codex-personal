@@ -76,6 +76,12 @@ async fn active_fork_omits_the_current_prompt_and_keeps_the_source_attached() ->
         app.upsert_agent_picker_thread(
             child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
         );
+        app.chat_widget.set_queue_autosend_suppressed(true);
+        assert!(app.chat_widget.queue_user_message_with_options(
+            "follow-up for source".into(),
+            crate::bottom_pane::QueuedInputAction::Plain,
+            Vec::new(),
+        ));
         requests.lock().expect("request recorder").clear();
         let mut tui = crate::tui::test_support::make_test_tui()?;
         app.handle_event(
@@ -103,6 +109,8 @@ async fn active_fork_omits_the_current_prompt_and_keeps_the_source_attached() ->
         assert!(app.agents_overview.dispatched_requests.contains_key(&child));
         let fork_id = app.chat_widget.thread_id().expect("fork thread");
         assert_ne!(fork_id, source_id);
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(app.agents_overview.input_states[&source_id].has_unsent_input());
         let fork = server.thread_read(fork_id, /*include_turns*/ true).await?;
         let fork_text = serde_json::to_string(&fork.turns)?;
         assert!(fork_text.contains("Previous prompt"));

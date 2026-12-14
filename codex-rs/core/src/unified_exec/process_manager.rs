@@ -913,6 +913,8 @@ impl UnifiedExecProcessManager {
         }
         // Serialize writes and polls on the original terminal.
         let _interaction_guard = locked_process.interaction_lock().lock_owned().await;
+        let wait_until_exit = request.input.is_empty() && request.yield_time_ms == u64::MAX;
+        let _remote_poll_guard = locked_process.guard_remote_poll(wait_until_exit).await;
         // A queued write must observe strict review enabled while it was waiting.
         let strict_auto_review = context.step_context.turn.strict_auto_review_enabled();
         let approval = {
@@ -1041,7 +1043,6 @@ impl UnifiedExecProcessManager {
             }
         }
 
-        let wait_until_exit = request.input.is_empty() && request.yield_time_ms == u64::MAX;
         let yield_time_ms = {
             // Empty polls use configurable background timeout bounds. Non-empty
             // writes keep a fixed max cap so interactive stdin remains responsive.

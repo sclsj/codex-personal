@@ -18,6 +18,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  regressions:
+    name: Personalization regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+        working-directory: codex-rs
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      RUST_TEST_THREADS: "2"
+      INSTA_UPDATE: "no"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare Linux dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libcap-dev libasound2-dev bubblewrap
+          bash ../.github/scripts/personal-macos-v8.sh
+      - name: Cache test dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            codex-rs/target/debug
+          key: personal-tests-linux-v1-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/Cargo.lock', 'codex-rs/.cargo/config.toml', '.cargo/config.toml') }}
+      - name: Test core and terminal behavior
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked --no-fail-fast -p codex-core -p codex-tui --lib -- \
+            drain_tests output_collection_stays_bounded usage_limit_wait config_schema_matches_fixture \
+            wake_summaries_distinguish multi_agent_v2_wait_agent active_fork active_slash_fork \
+            review_and_fork_during_mcp_startup pending_mcp_startup_does_not_unblock_external_review \
+            resize_reflow::tests capped_thread_switch_emits_history retracting_a_stream_suffix usage_limit_ui_tests authoritative_completion
+      - name: Test quota recovery against a mock server
+        if: ${{ !cancelled() }}
+        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-core --test usage_limit_resume
+      - name: Test agent messaging and wait instructions
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-core --test all -- \
+            host_mailbox_notifies_waiting_agent_and_delivers_once multi_agent_v2_wait_guidance \
+            multi_agent_v2_resume_refreshes_changed_wait_guidance multi_agent_v2_cold_resume_refreshes_legacy_usage_hints_once \
+            multi_agent_v2_wait_agent_tool_follows_configuration
+
   build:
     runs-on: macos-15
     timeout-minutes: 120
@@ -92,6 +143,18 @@ jobs:
           archive="codex-personal-$PACKAGE_VERSION-${GITHUB_SHA:0:12}-aarch64-apple-darwin.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C "$package" .
           shasum -a 256 "$archive" | tee "$archive.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Exercise terminal history, steering and forks
+        run: |
+          if ! command -v tmux >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
+          fi
+          binary="$RUNNER_TEMP/package/bin/codex"
+          for mode in visible append; do
+            node tui/tests/native_completion_review.mjs "$binary" "$mode" changed-long 80 24
+            node tui/tests/native_completion_review.mjs "$binary" "$mode" changed 80 24
+            node tui/tests/personal_turns.mjs "$binary" "$mode"
+          done
 
       - name: Upload package and checksum
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

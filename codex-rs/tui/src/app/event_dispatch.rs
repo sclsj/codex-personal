@@ -740,6 +740,15 @@ impl App {
                             } else {
                                 None
                             };
+                            // The channel store is discarded during primary-thread replacement.
+                            // Keep unsent input on the source, never in the new fork.
+                            if preserve_active_source
+                                && !from_locked_thread
+                                && let Some(input) = self.chat_widget.capture_thread_input_state()
+                                && input.has_unsent_input()
+                            {
+                                self.agents_overview.input_states.insert(thread_id, input);
+                            }
                             self.retain_subscriptions_for_fork();
                             self.detach_current_thread_for_navigation(app_server, Some(forked.session.thread_id)).await;
                             match self

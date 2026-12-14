@@ -860,6 +860,9 @@
             "auth_elicitation": {
               "type": "boolean"
             },
+            "auto_resume_usage_limits": {
+              "type": "boolean"
+            },
             "background_paginated_rollout_migration": {
               "type": "boolean"
             },
@@ -7948,6 +7951,9 @@
           "type": "boolean"
         },
         "auth_elicitation": {
+          "type": "boolean"
+        },
+        "auto_resume_usage_limits": {
           "type": "boolean"
         },
         "background_paginated_rollout_migration": {

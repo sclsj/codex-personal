@@ -116,6 +116,7 @@ async fn manual_retry_is_scoped_to_waiting_turn_and_cancellation_removes_it() {
     store.insert(UsageLimitWait {
         turn_id: turn.sub_id.clone(),
         retry: Notify::new(),
+        warning: USAGE_LIMIT_WAIT_HINT.to_string(),
     });
     let guard = WaitGuard(store);
     assert!(!retry_now(&session, "previous-turn"));

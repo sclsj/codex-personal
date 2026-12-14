@@ -2061,6 +2061,7 @@ async fn run_sampling_request(
                 return Err(err);
             }
         }
+        let waiting_for_quota = crate::usage_limit_wait::should_wait(&err, &turn_context);
         let retry = handle_response_stream_error(
             &mut retry_state,
             max_retries,
@@ -2075,6 +2076,17 @@ async fn run_sampling_request(
         .await?;
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
+        }
+        // A steer drops the retry future but keeps this turn alive. Its guard
+        // removed the wait handle, so clear the client pause before sampling again.
+        if waiting_for_quota && retry.is_err() && preempt.is_cancelled() {
+            sess.send_event(
+                &turn_context,
+                EventMsg::Warning(WarningEvent {
+                    message: codex_protocol::protocol::USAGE_LIMIT_RETRY_NOTICE.to_string(),
+                }),
+            )
+            .await;
         }
         // Recover typed errors (including filter guidance) before handing queued mail back
         // to the turn loop. Terminal errors and exhausted retries must still propagate.

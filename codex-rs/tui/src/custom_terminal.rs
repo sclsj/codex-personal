@@ -616,6 +616,28 @@ where
         Ok(())
     }
 
+    /// Reclaim a trailing provisional answer only when every changed row is
+    /// still ours. The next history insert starts at the first reclaimed row.
+    pub(crate) fn retract_visible_history_rows(
+        &mut self,
+        count: usize,
+        size: Size,
+    ) -> io::Result<bool> {
+        let Ok(count) = u16::try_from(count) else {
+            return Ok(false);
+        };
+        let mut area = self.viewport_area;
+        if count > self.visible_history_rows || count > area.top() || area.is_empty() {
+            return Ok(false);
+        }
+        area.y -= count;
+        self.clear_native_rows_from(area.y, size)?;
+        let remaining = self.visible_history_rows - count;
+        self.set_viewport_area(area);
+        self.restore_visible_history_rows(remaining);
+        Ok(true)
+    }
+
     pub(crate) fn note_history_rows_inserted(&mut self, inserted_rows: u16) {
         self.visible_history_rows = self
             .visible_history_rows
@@ -964,6 +986,20 @@ mod tests {
         let output = terminal.backend().output();
         assert!(output.is_empty());
         assert_eq!(terminal.viewport_area.y, 0);
+    }
+
+    #[test]
+    fn retracting_a_stream_suffix_cannot_erase_archived_rows_or_the_shell() {
+        let mut terminal = Terminal::with_options(CaptureBackend::new(80, 24)).expect("terminal");
+        terminal.set_viewport_area(Rect::new(0, 18, 80, 6));
+        terminal.note_history_rows_inserted(4);
+        let size = Size::new(80, 24);
+        assert!(!terminal.retract_visible_history_rows(5, size).unwrap());
+        assert!(terminal.backend().output().is_empty());
+        assert!(terminal.retract_visible_history_rows(2, size).unwrap());
+        assert_eq!(terminal.viewport_area.y, 16);
+        assert_eq!(terminal.visible_history_rows(), 2);
+        assert_eq!(terminal.owned_visible_start(size), 14);
     }
 
     #[test]

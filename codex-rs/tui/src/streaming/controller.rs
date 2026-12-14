@@ -206,8 +206,8 @@ impl StreamCore {
     ///
     /// This intentionally re-renders from the full raw source instead of
     /// trying to stitch together queued stable lines and the current tail. The
-    /// remaining rows keep the stream's spacing so emitted offsets stay valid. Consolidation
-    /// renders the returned source with the completed cell's spacing policy. Callers that skip
+    /// remaining rows keep the stream's spacing. The emitted offset is provisional:
+    /// consolidation verifies the printed prefix before committing this suffix. Callers that skip
     /// `reset()` can accidentally replay a finished stream into the next answer.
     fn finalize_remaining(&mut self, completed_source: Option<&str>) -> (Vec<HyperlinkLine>, String) {
         let source = self.state.collector.finalize_and_take_source();

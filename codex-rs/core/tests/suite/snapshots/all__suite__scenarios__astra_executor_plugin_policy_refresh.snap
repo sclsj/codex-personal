@@ -107,7 +107,7 @@ Settings:
     - All agents use the same current working directory.
     - As a result, edits made by one agent are immediately visible to all other agents.
 
-    When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.
+    When waiting only for agent work, call `wait_agent` with `timeout_ms: -1` to wait without a timeout. It still wakes for agent messages, completion, new user input, or cancellation. Use a long finite timeout (up to one hour) when a real deadline or scheduled check matters. Avoid repeated short polls that return no progress. For an existing background terminal, empty `write_stdin` with `yield_time_ms: -1` waits for command exit without a timeout and remains interruptible; use finite polling when intermediate output or an interactive prompt requires attention. When wrapping a long terminal wait in `functions.exec`, also set the enclosing cell's positive `yield_time_ms` to a long value such as 3600000; use a similarly long `functions.wait` if it yields. The -1 sentinel belongs to the nested `write_stdin` tool, not the code-mode cell.
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 

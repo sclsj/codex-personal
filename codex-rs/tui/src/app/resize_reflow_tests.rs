@@ -24,6 +24,24 @@ async fn unlimited_initial_replay_is_not_discarded_by_stream_consolidation() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn capped_thread_switch_emits_history_before_visible_repairs() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(32);
+    tui.clear_for_thread_switch()?;
+    app.begin_thread_switch_history_replay_buffer();
+    app.transcript_cells = plain_history_cells(24);
+    app.finish_initial_history_replay_buffer(&mut tui);
+    let size = tui.terminal.last_known_screen_size;
+    app.handle_draw_pre_render(&mut tui, size)?;
+    let lines = tui.pending_history_lines_for_test();
+    assert!(!lines.is_empty());
+    assert!(lines.len() <= 32);
+    assert!(!app.native_history.source_replay_pending);
+    Ok(())
+}
+
 fn plain_history_cells(count: usize) -> Vec<Arc<dyn HistoryCell>> {
     (0..count)
         .map(|index| {

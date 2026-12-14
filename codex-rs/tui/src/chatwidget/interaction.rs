@@ -446,6 +446,10 @@ impl ChatWidget {
         self.bottom_pane.replace_view_if_present(view_id, view);
     }
 
+    pub(crate) fn has_view_id(&self, view_id: &'static str) -> bool {
+        self.bottom_pane.has_view_id(view_id)
+    }
+
     pub(crate) fn selected_index_for_present_view(&self, view_id: &'static str) -> Option<usize> {
         self.bottom_pane.selected_index_for_present_view(view_id)
     }

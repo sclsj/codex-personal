@@ -239,6 +239,10 @@ impl App {
 
         SelectionViewParams {
             view_id: Some(AGENT_PICKER_VIEW_ID),
+            is_searchable: true,
+            search_mode: crate::bottom_pane::SearchMode::OnDemand(crate::key_hint::plain(
+                crossterm::event::KeyCode::Char('/'),
+            )),
             title: Some("Subagents".to_string()),
             subtitle: Some(AgentNavigationState::picker_subtitle()),
             footer_hint: Some(standard_popup_hint_line()),
@@ -1837,6 +1841,18 @@ impl App {
                     if was_reconnecting && !read_only && provider_error.is_none() {
                         self.chat_widget.maybe_send_next_queued_input();
                     }
+                } else if !read_only
+                    && provider_error.is_none()
+                    && let Some(mut input) =
+                        self.agents_overview.input_states.remove(&resumed_thread_id)
+                {
+                    // /resume can rejoin an active fork source without going through the
+                    // agents overview. Reconcile receipts before restoring its local queue.
+                    self.chat_widget.update_input_collaboration_mode(
+                        &mut input, /*has_resumed_mode*/ true,
+                    );
+                    self.restore_session_draft(resumed_thread_id, input, None)
+                        .await;
                 }
                 if let Some(error) = provider_error {
                     self.chat_widget

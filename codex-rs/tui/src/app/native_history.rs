@@ -16,6 +16,8 @@ struct PendingCell {
 
 #[derive(Default)]
 pub(super) struct NativeHistory {
+    /// A newly attached transcript has no printed rows to repair yet.
+    pub(super) source_replay_pending: bool,
     pending: VecDeque<PendingCell>,
 }
 
@@ -106,6 +108,7 @@ impl NativeHistory {
 
     /// A deliberate native resize/rollback replay supersedes queued settled output.
     pub(super) fn replayed(&mut self) {
+        self.source_replay_pending = false;
         let mut blocked = false;
         self.pending.retain(|entry| {
             blocked |= is_pending(entry.source.as_ref());

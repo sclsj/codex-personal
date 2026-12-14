@@ -86,8 +86,17 @@ async fn an_open_picker_updates_status_without_changing_its_selection() -> Resul
         /*agent_role*/ None,
         /*is_closed*/ false,
     );
+    let other = ThreadId::new();
+    app.agent_navigation
+        .upsert(other, Some("secondary".into()), None, false);
+    assert!(!app.replace_agent_picker_view(None));
+    assert!(app.agent_navigation.picker_row_ids.is_empty());
     let params = app.agent_picker_selection_view_params(None);
     app.chat_widget.show_selection_view(params);
+    for c in "/worker".chars() {
+        app.chat_widget
+            .handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
     app.enqueue_thread_notification(id, turn_started_notification(id, "turn-1"))
         .await?;
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("[Running]"));
@@ -101,5 +110,6 @@ async fn an_open_picker_updates_status_without_changing_its_selection() -> Resul
     .await?;
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("[Waiting for reset]"));
     assert_eq!(app.selected_agent_picker_thread_id(), Some(id));
+    assert!(!render_bottom_popup(&app.chat_widget, 100).contains("secondary"));
     Ok(())
 }

@@ -103,6 +103,9 @@ pub(crate) struct UnifiedExecProcess {
     output: OutputHandles,
     output_drained: Arc<Notify>,
     interaction_lock: Arc<Mutex<()>>,
+    // Finite remote polls own their deadline. An indefinite poll still serializes
+    // stdin, but must let the post-exit reader finish when a child inherits a pipe.
+    finite_poll_lock: Arc<Mutex<()>>,
     state_tx: watch::Sender<ProcessState>,
     state_rx: watch::Receiver<ProcessState>,
     output_task: Option<JoinHandle<()>>,
@@ -149,6 +152,7 @@ impl UnifiedExecProcess {
             output,
             output_drained,
             interaction_lock: Arc::new(Mutex::new(())),
+            finite_poll_lock: Arc::new(Mutex::new(())),
             state_tx,
             state_rx,
             output_task: None,
@@ -202,6 +206,17 @@ impl UnifiedExecProcess {
 
     pub(super) fn interaction_lock(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.interaction_lock)
+    }
+
+    pub(super) async fn guard_remote_poll(
+        &self,
+        wait_until_exit: bool,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.output.drain_policy == OutputDrainPolicy::WaitForOutputClosure && !wait_until_exit {
+            Some(self.finite_poll_lock.lock().await)
+        } else {
+            None
+        }
     }
 
     pub(super) fn has_exited(&self) -> bool {
@@ -425,7 +440,7 @@ impl UnifiedExecProcess {
             output_handles,
             managed.output_tx.clone(),
             managed.state_tx.clone(),
-            managed.interaction_lock(),
+            Arc::clone(&managed.finite_poll_lock),
         ));
 
         let mut state_rx = managed.state_rx.clone();
@@ -455,7 +470,7 @@ impl UnifiedExecProcess {
         output_handles: OutputHandles,
         output_tx: broadcast::Sender<Vec<u8>>,
         state_tx: watch::Sender<ProcessState>,
-        interaction_lock: Arc<Mutex<()>>,
+        finite_poll_lock: Arc<Mutex<()>>,
     ) -> JoinHandle<()> {
         let OutputHandles {
             output_buffer,
@@ -478,8 +493,8 @@ impl UnifiedExecProcess {
                 collection_finished.cancelled().await;
                 let _ = state_rx.wait_for(|state| state.has_exited).await;
                 tokio::time::sleep(REMOTE_OUTPUT_DRAIN_GRACE).await;
-                // An active poll keeps its own deadline, including transport recovery.
-                interaction_lock.lock_owned().await
+                // Let finite polls finish their own transport recovery first.
+                finite_poll_lock.lock_owned().await
             };
             tokio::pin!(drain);
             let mut final_drain = false;
@@ -702,5 +717,59 @@ impl UnifiedExecProcess {
 impl Drop for UnifiedExecProcess {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod drain_tests {
+    use super::*;
+    use crate::unified_exec::process_tests::remote_process;
+
+    #[tokio::test(start_paused = true)]
+    async fn indefinite_poll_allows_remote_final_drain_without_pipe_closure() {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            codex_sandboxing::SandboxType::None,
+        )
+        .await;
+        let _interaction = process.interaction_lock().lock_owned().await;
+        let _poll = process.guard_remote_poll(/*wait_until_exit*/ true).await;
+        process.output.collection_finished.cancel();
+        process
+            .state_tx
+            .send_modify(|state| *state = state.exited(Some(0)));
+        tokio::time::timeout(
+            REMOTE_OUTPUT_DRAIN_GRACE + Duration::from_secs(1),
+            process.output.cancellation_token.cancelled(),
+        )
+        .await
+        .expect("the final read must not wait on the poll's stdin lock");
+        assert!(process.output.output_closed.load(Ordering::Acquire));
+        assert!(process.interaction_lock().try_lock_owned().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finite_poll_retains_its_own_remote_output_deadline() {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            codex_sandboxing::SandboxType::None,
+        )
+        .await;
+        let poll = process.guard_remote_poll(/*wait_until_exit*/ false).await;
+        process.output.collection_finished.cancel();
+        process
+            .state_tx
+            .send_modify(|state| *state = state.exited(Some(0)));
+        tokio::time::sleep(REMOTE_OUTPUT_DRAIN_GRACE + Duration::from_secs(1)).await;
+        assert!(!process.output.cancellation_token.is_cancelled());
+        drop(poll);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            process.output.cancellation_token.cancelled(),
+        )
+        .await
+        .expect("releasing the poll must allow the final read");
     }
 }

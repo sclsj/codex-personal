@@ -1612,6 +1612,9 @@ impl BottomPane {
         };
 
         let replaces_active_view = index + 1 == self.view_stack.len();
+        if params.is_searchable && params.initial_search_query.is_none() {
+            params.initial_search_query = self.view_stack[index].search_query().map(str::to_owned);
+        }
         self.apply_standard_popup_hint(&mut params);
         let mut view = list_selection_view::ListSelectionView::new(
             params,
@@ -1710,6 +1713,12 @@ impl BottomPane {
         {
             view.complete_selection_toggle(index);
         }
+    }
+
+    pub(crate) fn has_view_id(&self, view_id: &'static str) -> bool {
+        self.view_stack
+            .iter()
+            .any(|view| view.view_id() == Some(view_id))
     }
 
     pub(crate) fn selected_index_for_present_view(&self, view_id: &'static str) -> Option<usize> {

@@ -174,6 +174,7 @@ impl App {
         }
 
         if buffer.render_from_transcript_tail || self.overlay.is_some() {
+            self.native_history.source_replay_pending = true;
             // Reflow clears any pre-replay or partially emitted history and applies the reserved
             // history width. It also waits for an active overlay to close before rebuilding.
             self.schedule_immediate_resize_reflow(tui);
@@ -280,14 +281,16 @@ impl App {
     }
 
     fn append_only_native_history(&self, tui: &tui::Tui) -> bool {
-        !tui.is_owned_screen()
+        !self.native_history.source_replay_pending
+            && !tui.is_owned_screen()
             && !tui.is_alt_screen_active()
             && crate::native_scrollback::reflow_mode()
                 == crate::native_scrollback::ReflowMode::Append
     }
 
     fn visible_native_history(&self, tui: &tui::Tui) -> bool {
-        !tui.is_owned_screen()
+        !self.native_history.source_replay_pending
+            && !tui.is_owned_screen()
             && !tui.is_alt_screen_active()
             && crate::native_scrollback::reflow_mode()
                 == crate::native_scrollback::ReflowMode::Visible
@@ -574,6 +577,7 @@ impl App {
         }
         let width = self.chat_widget.history_wrap_width(terminal_width.0);
         if self.transcript_cells.is_empty() {
+            self.native_history.source_replay_pending = false;
             // Drop any queued pre-resize/pre-consolidation inserts before rebuilding from cells.
             tui.clear_pending_history_lines();
             self.reset_history_emission_state();
@@ -647,7 +651,10 @@ impl App {
         if self.pending_thread_usage_history_refresh {
             self.refresh_thread_usage_history_tail(tui)?;
         }
-        self.request_scrollback_history_top_up(reflowed_rows);
+        // The screen-sized suffix says nothing about how much scrollback is loaded.
+        if !visible_reflow {
+            self.request_scrollback_history_top_up(reflowed_rows);
+        }
 
         Ok(terminal_width)
     }
@@ -718,6 +725,7 @@ impl App {
 
     /// Discard terminal render products while preserving the canonical cells and view position.
     fn discard_scrollback_render_work(&mut self, tui: &mut tui::Tui) {
+        self.native_history.source_replay_pending = false;
         self.transcript_reflow.clear_pending_reflow();
         self.transcript_reflow.clear_stream_flags();
         self.reset_history_emission_state();

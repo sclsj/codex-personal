@@ -19,6 +19,7 @@ use crate::app_event::ConsolidationScrollbackReflow;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::pager_overlay::Overlay;
+use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::tui;
 
 impl App {
@@ -29,6 +30,15 @@ impl App {
         scrollback_reflow: ConsolidationScrollbackReflow,
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
     ) -> Result<()> {
+        // Verify the printed prefix before queuing the last delta. A long final
+        // delta could otherwise scroll a still-correctable mistake off screen.
+        let corrected = scrollback_reflow == ConsolidationScrollbackReflow::Required
+            && self.correct_native_stream_prefix(tui, &source)?;
+        let deferred_history_cell = if corrected {
+            None
+        } else {
+            deferred_history_cell
+        };
         // Some finalize paths must preserve a last provisional stream cell long
         // enough for queue ordering, then fold it into the canonical
         // source-backed cell during consolidation.
@@ -51,7 +61,88 @@ impl App {
             source.copy_source().map_or(/*default*/ 0, str::len)
         );
         let start = trailing_run_start::<history_cell::AgentMessageCell>(&self.transcript_cells);
-        self.replace_agent_message(tui, start..end, source, scrollback_reflow)
+        let reflow = if corrected {
+            ConsolidationScrollbackReflow::IfResizeReflowRan
+        } else {
+            scrollback_reflow
+        };
+        self.replace_agent_message(tui, start..end, source, reflow)
+    }
+
+    /// Replace only the divergent suffix of a partially printed assistant reply.
+    /// Unprinted fragments still belong to the journal and must not be counted
+    /// as terminal rows. A fully deferred message consolidates normally.
+    fn correct_native_stream_prefix(
+        &mut self,
+        tui: &mut tui::Tui,
+        source: &history_cell::AgentMarkdownCell,
+    ) -> Result<bool> {
+        if tui.is_owned_screen()
+            || self.initial_history_replay_buffer.is_some()
+            || self.native_history.source_replay_pending
+            || crate::native_scrollback::reflow_mode()
+                == crate::native_scrollback::ReflowMode::Replay
+        {
+            return Ok(false);
+        }
+        let start = trailing_run_start::<history_cell::AgentMessageCell>(&self.transcript_cells);
+        let size = tui.terminal.size()?;
+        let width = self.chat_widget.history_wrap_width(size.width);
+        let mode = self.chat_widget.history_render_mode();
+        let printed: Vec<_> = self.transcript_cells[start..]
+            .iter()
+            .take_while(|cell| !self.native_history.contains(cell))
+            .flat_map(|cell| cell.display_hyperlink_lines_for_mode(width, mode))
+            .collect();
+        if printed.is_empty() {
+            return Ok(false);
+        }
+        let mut completed = source.display_hyperlink_lines_for_mode(width, mode);
+        let shared = printed
+            .iter()
+            .zip(&completed)
+            .take_while(|(before, after)| before == after)
+            .count();
+        if shared == printed.len() {
+            return Ok(false);
+        }
+
+        let wrap = self.history_line_wrap_policy();
+        let (_, changed_rows) = crate::insert_history::wrap_history_hyperlink_lines(
+            &printed[shared..],
+            usize::from(size.width.max(1)),
+            wrap,
+        );
+        let can_rewind = self.overlay.is_none()
+            && !tui.is_alt_screen_active()
+            && size == tui.terminal.last_known_screen_size;
+        if can_rewind {
+            tui.flush_history_before_visible_reflow()?;
+        }
+        if can_rewind
+            && tui
+                .terminal
+                .retract_visible_history_rows(changed_rows, size)?
+        {
+            completed.drain(..shared);
+        } else {
+            // Off-screen scrollback belongs to the terminal. Explicitly supersede
+            // the old text instead of silently skipping the corrected opening.
+            completed.insert(
+                0,
+                HyperlinkLine::new(ratatui::text::Line::from(
+                    "Correction to the preceding response",
+                )),
+            );
+        }
+        self.native_history.retain(&self.transcript_cells[..start]);
+        self.last_rendered_history_tail = None;
+        if self.overlay.is_some() {
+            self.deferred_history_lines.extend(completed);
+        } else {
+            tui.insert_history_hyperlink_lines_with_wrap_policy(completed, wrap);
+        }
+        Ok(true)
     }
 
     pub(super) fn replace_agent_message(

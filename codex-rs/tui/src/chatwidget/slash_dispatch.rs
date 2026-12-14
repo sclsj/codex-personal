@@ -148,10 +148,19 @@ impl ChatWidget {
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
     ) -> bool {
-        if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() && cmd != SlashCommand::Fork {
+        if cmd == SlashCommand::Fork {
+            // Only a started, identified turn has a stable beforeTurnId. Keep
+            // image preparation and the admission-to-start gap protected.
+            return self.review.is_review_mode
+                || self.pending_image_submission.is_some()
+                || self.input_queue.user_turn_pending_start
+                || self.turn_lifecycle.admitted_turn_id.is_some()
+                || (!self.turn_lifecycle.agent_turn_running
+                    && self.is_user_turn_pending_or_running());
+        }
+        if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
             return self.is_user_turn_pending_or_running()
-                || (cmd == SlashCommand::Review
-                    && self.input_queue.has_queued_follow_up_messages());
+                || self.input_queue.has_queued_follow_up_messages();
         }
 
         (!cmd.available_during_task()
@@ -164,12 +173,6 @@ impl ChatWidget {
                 && (self.input_queue.user_turn_pending_start
                     || self.turn_lifecycle.agent_turn_running))
             || (cmd == SlashCommand::Export && self.input_queue.suppress_queue_autosend)
-            || (cmd == SlashCommand::Fork
-                && (self.review.is_review_mode || self.input_queue.user_turn_pending_start))
-            || (cmd == SlashCommand::Review
-                && source == SlashCommandDispatchSource::Live
-                && (self.is_user_turn_pending_or_running()
-                    || self.input_queue.has_queued_follow_up_messages()))
     }
 
     pub(crate) fn dispatch_command(&mut self, cmd: SlashCommand) {
@@ -204,7 +207,7 @@ impl ChatWidget {
             return;
         }
 
-        if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() && cmd != SlashCommand::Fork {
+        if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
             self.bottom_pane
                 .set_composer_text(String::new(), Vec::new(), Vec::new());
             self.bottom_pane.drain_pending_submission_state();

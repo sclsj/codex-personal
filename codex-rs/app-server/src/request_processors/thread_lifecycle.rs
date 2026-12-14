@@ -1256,6 +1256,22 @@ pub(super) async fn handle_pending_thread_resume_request(
     outgoing
         .send_response_with_thread_originator(request_id, response, originator)
         .await;
+    // Replay the current pause only to the joining client. The listener orders
+    // this snapshot with subsequent retry and turn-completion notifications.
+    if let Some(message) = active_turn_metadata
+        .as_ref()
+        .and_then(|turn| conversation.usage_limit_warning(&turn.turn_id))
+    {
+        outgoing
+            .send_server_notification_to_connections(
+                &[connection_id],
+                ServerNotification::Warning(codex_app_server_protocol::WarningNotification {
+                    thread_id: Some(conversation_id.to_string()),
+                    message,
+                }),
+            )
+            .await;
+    }
     // Warm metadata-only resumes skip history reconstruction. Cold paginated children can
     // replay usage using attribution captured before the listener was attached.
     if let Some(token_usage_turn_id) = token_usage_turn_id {

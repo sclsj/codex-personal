@@ -261,9 +261,16 @@ impl App {
         self.agent_navigation.picker_row_ids.get(selected).copied()
     }
 
-    pub(super) fn replace_agent_picker_view(&mut self, selected_thread_id: Option<ThreadId>) {
+    pub(super) fn replace_agent_picker_view(
+        &mut self,
+        selected_thread_id: Option<ThreadId>,
+    ) -> bool {
+        if !self.chat_widget.has_view_id(AGENT_PICKER_VIEW_ID) {
+            return false;
+        }
         let params = self.agent_picker_selection_view_params(selected_thread_id);
-        self.chat_widget.replace_selection_view_if_present(AGENT_PICKER_VIEW_ID, params);
+        self.chat_widget
+            .replace_selection_view_if_present(AGENT_PICKER_VIEW_ID, params)
     }
 
     /// Keep the approval notice and any open picker in sync with the same navigation state.
@@ -275,15 +282,6 @@ impl App {
             .map(|id| self.thread_label(id))
             .collect();
         self.chat_widget.set_pending_thread_approvals(pending);
-        if !self.chat_widget.has_active_modal() {
-            return false;
-        }
-        let selected = self
-            .chat_widget
-            .selected_index_for_present_view(AGENT_PICKER_VIEW_ID)
-            .and_then(|index| self.agent_navigation.picker_row_ids.get(index).copied());
-        let params = self.agent_picker_selection_view_params(selected);
-        self.chat_widget
-            .replace_selection_view_if_present(AGENT_PICKER_VIEW_ID, params)
+        self.replace_agent_picker_view(self.selected_agent_picker_thread_id())
     }
 }

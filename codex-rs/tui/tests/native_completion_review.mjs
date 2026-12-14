@@ -1,5 +1,5 @@
 // Local-only checks that missing final deltas and corrected authoritative text reach native history in full.
-// Usage: node tui/tests/native_completion_review.mjs /absolute/codex [visible|append] [missing|changed|long] [width] [height]
+// Usage: node tui/tests/native_completion_review.mjs /absolute/codex [visible|append] [missing|changed|long|changed-long] [width] [height]
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -15,15 +15,17 @@ const width = process.argv[5] ?? '80';
 const height = process.argv[6] ?? '24';
 assert(binary && path.isAbsolute(binary));
 assert(['visible', 'append'].includes(mode));
-assert(['missing', 'changed', 'long'].includes(scenario));
+assert(['missing', 'changed', 'long', 'changed-long'].includes(scenario));
+const changed = scenario.startsWith('changed');
+const long = scenario.endsWith('long');
 const home = mkdtempSync(path.join(tmpdir(), 'codex-native-completion-'));
 const session = `codex-native-completion-${process.pid}`;
-const tmux = (...args) => execFileSync('tmux', args, { encoding: 'utf8' });
+const tmux = (...args) => execFileSync('tmux', ['-L', session, '-f', '/dev/null', ...args], { encoding: 'utf8' });
 const marker = 'streaming-prefix-sentinel';
-const prefix = `streaming-prefix-sentinel: ${scenario === 'changed' ? 'Obsolete preliminary result.' : 'Kept introductory result.'}\n`;
-const source = `streaming-prefix-sentinel: ${scenario === 'changed' ? 'Corrected authoritative result.' : 'Kept introductory result.'}\n\nAdditional paragraph one. missing-paragraph-one-sentinel\n\nAdditional paragraph two. missing-paragraph-two-sentinel\n\nAdditional paragraph three. missing-paragraph-three-sentinel\n\nAuthoritative ending. work were changed.`;
+const prefix = `streaming-prefix-sentinel: ${changed ? 'Obsolete preliminary result.' : 'Kept introductory result.'}\n`;
+const source = `streaming-prefix-sentinel: ${changed ? 'Corrected authoritative result.' : 'Kept introductory result.'}\n\nAdditional paragraph one. missing-paragraph-one-sentinel\n\nAdditional paragraph two. missing-paragraph-two-sentinel\n\nAdditional paragraph three. missing-paragraph-three-sentinel\n\nAuthoritative ending. work were changed.`;
 const suffix = '';
-const longParagraphs = scenario === 'long' ? Array.from({ length: 21 }, (_, offset) => `Additional authoritative paragraph ${offset + 4}. missing-paragraph-${offset + 4}-sentinel`).join('\n\n') : '';
+const longParagraphs = long ? Array.from({ length: 21 }, (_, offset) => `Additional authoritative paragraph ${offset + 4}. missing-paragraph-${offset + 4}-sentinel`).join('\n\n') : '';
 const completedSource = longParagraphs ? source.replace('Authoritative ending.', `${longParagraphs}\n\nAuthoritative ending.`) : source;
 const usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: null, output_tokens_details: null };
 let release;
@@ -115,8 +117,8 @@ try {
   console.log(JSON.stringify(result));
   assert.equal(copies, 1, 'the authoritative introductory paragraph was duplicated or omitted');
   for (const suffixMarker of ['missing-paragraph-one-sentinel', 'missing-paragraph-two-sentinel', 'missing-paragraph-three-sentinel', 'Authoritative ending.']) assert.equal(full.split(suffixMarker).length - 1, 1, `${suffixMarker} was omitted or duplicated`);
-  if (scenario === 'changed') { assert(full.includes('Corrected authoritative result.')); assert(!full.includes('Obsolete preliminary result.')); }
-  if (scenario === 'long') for (let index = 4; index <= 24; index += 1) assert.equal(full.split(`missing-paragraph-${index}-sentinel`).length - 1, 1, `authoritative paragraph ${index} was omitted or duplicated`);
+  if (changed) { assert(full.includes('Corrected authoritative result.')); assert(!full.includes('Obsolete preliminary result.')); }
+  if (long) for (let index = 4; index <= 24; index += 1) assert.equal(full.split(`missing-paragraph-${index}-sentinel`).length - 1, 1, `authoritative paragraph ${index} was omitted or duplicated`);
   assert(full.includes('shell-prefix-sentinel'), 'shell history was erased');
   assert.equal(requests.length, 2, 'unexpected model requests');
 } finally {

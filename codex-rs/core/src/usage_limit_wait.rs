@@ -23,6 +23,7 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 struct UsageLimitWait {
     turn_id: String,
     retry: Notify,
+    warning: String,
 }
 
 // Dropping the request future on interruption also removes its retry handle.
@@ -47,6 +48,19 @@ pub(crate) fn retry_now(sess: &Session, turn_id: &str) -> bool {
         return true;
     }
     false
+}
+
+impl crate::codex_thread::CodexThread {
+    /// A newly attached client missed the original warning. Only replay a live wait
+    /// belonging to the same turn as the listener's resume snapshot.
+    pub fn usage_limit_warning(&self, turn_id: &str) -> Option<String> {
+        let wait = self
+            .session
+            .services
+            .thread_extension_data
+            .get::<UsageLimitWait>()?;
+        (wait.turn_id == turn_id).then(|| wait.warning.clone())
+    }
 }
 
 impl ThreadManager {
@@ -222,15 +236,16 @@ pub(crate) async fn wait(
     store.insert(UsageLimitWait {
         turn_id: turn.sub_id.clone(),
         retry: Notify::new(),
+        warning: format!("{err}\n{USAGE_LIMIT_WAIT_HINT}"),
     });
-    let _guard = WaitGuard(store);
+    let guard = WaitGuard(store);
     let wait = store
         .get::<UsageLimitWait>()
         .expect("registered usage-limit wait");
     sess.send_event(
         turn,
         EventMsg::Warning(WarningEvent {
-            message: format!("{err}\n{USAGE_LIMIT_WAIT_HINT}"),
+            message: wait.warning.clone(),
         }),
     )
     .await;
@@ -250,6 +265,7 @@ pub(crate) async fn wait(
         _ = wait.retry.notified() => {},
         _ = poll => {},
     }
+    drop(guard);
     sess.send_event(
         turn,
         EventMsg::Warning(WarningEvent {
