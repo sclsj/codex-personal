@@ -30,7 +30,7 @@ const EXEC_DESCRIPTION_TEMPLATE: &str = r#"Run JavaScript code to orchestrate/co
 - Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.
 - You may optionally start the tool input with a first-line pragma like `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.
 - `yield_time_ms` asks `exec` to yield early if the script is still running. Defaults to {{ default_exec_yield_time_ms }} ms.
-- `max_output_tokens` sets the token budget for direct `exec` results. Defaults to 10000 tokens.
+- `max_output_tokens` sets the token budget for direct `exec` results. Defaults to {{ default_max_output_tokens }} tokens.
 - When the JS code is fully evaluated, the isolate's lifetime ends and unawaited promises are silently discarded.
 
 - Global helpers:
@@ -49,7 +49,7 @@ const EXEC_DESCRIPTION_TEMPLATE: &str = r#"Run JavaScript code to orchestrate/co
 const WAIT_DESCRIPTION_TEMPLATE: &str = r#"- Use `wait` only after `exec` returns `Script running with cell ID ...`.
 - `cell_id` identifies the running `exec` cell to resume.
 - `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.
-- `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.
+- `max_tokens` limits how much new output this wait call returns. Defaults to {{ default_max_output_tokens }} tokens.
 - `terminate: true` stops the running cell; false or omitted waits for output.
 - `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.
 - If the cell is still running, `wait` may yield again with the same `cell_id`.
@@ -292,6 +292,7 @@ pub fn build_exec_tool_description_and_definitions(
     _deferred_tools: &[ToolDefinition],
     namespace_descriptions: &BTreeMap<String, ToolNamespaceDescription>,
     default_exec_yield_time_ms: u64,
+    default_max_output_tokens: usize,
     code_mode_only: bool,
     image_detail_visibility: ImageDetailVisibility,
     deferred_tool_discovery: DeferredToolDiscovery,
@@ -310,6 +311,10 @@ pub fn build_exec_tool_description_and_definitions(
         .replace(
             "{{ default_exec_yield_time_ms }}",
             &default_exec_yield_time_ms.to_string(),
+        )
+        .replace(
+            "{{ default_max_output_tokens }}",
+            &default_max_output_tokens.to_string(),
         )
         .replace("{{ image_helper }}", image_helper);
     if !description.is_empty() {
@@ -410,8 +415,11 @@ pub fn build_exec_tool_description_and_definitions(
     (sections.join("\n\n"), entries)
 }
 
-pub fn build_wait_tool_description() -> &'static str {
-    WAIT_DESCRIPTION_TEMPLATE
+pub fn build_wait_tool_description(default_max_output_tokens: usize) -> String {
+    WAIT_DESCRIPTION_TEMPLATE.replace(
+        "{{ default_max_output_tokens }}",
+        &default_max_output_tokens.to_string(),
+    )
 }
 
 pub fn normalize_code_mode_identifier(tool_key: &str) -> String {
@@ -802,6 +810,7 @@ mod tests {
             &[],
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -823,6 +832,7 @@ bar"
             &[],
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ false,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -886,6 +896,7 @@ bar"
             &[],
             &namespace_descriptions,
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -935,6 +946,7 @@ bar"
             &[],
             &namespace_descriptions,
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -981,6 +993,7 @@ bar"
             &[],
             &namespace_descriptions,
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -1089,6 +1102,7 @@ bar"
             &[],
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -1130,6 +1144,7 @@ bar"
             &[deferred_tool],
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -1176,6 +1191,7 @@ bar"
                     &deferred_tools,
                     &BTreeMap::new(),
                     crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                    crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
                     code_mode_only,
                     ImageDetailVisibility::Visible,
                     discovery,
@@ -1194,6 +1210,7 @@ bar"
                     &[],
                     &BTreeMap::new(),
                     crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                    crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
                     code_mode_only,
                     ImageDetailVisibility::Visible,
                     discovery,

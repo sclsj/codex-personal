@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub(crate) fn create_wait_tool(
     description_override: Option<&str>,
     parameters_override: Option<&str>,
+    default_max_output_tokens: usize,
 ) -> ToolSpec {
     let properties = BTreeMap::from([
         (
@@ -20,9 +21,9 @@ pub(crate) fn create_wait_tool(
         ),
         (
             "max_tokens".to_string(),
-            JsonSchema::number(Some(
-                "Output token budget for this wait call. Defaults to 10000 tokens.".to_string(),
-            )),
+            JsonSchema::number(Some(format!(
+                "Output token budget for this wait call. Defaults to {default_max_output_tokens} tokens."
+            ))),
         ),
         (
             "terminate".to_string(),
@@ -38,7 +39,7 @@ pub(crate) fn create_wait_tool(
             format!(
                 "Waits on a yielded `{}` cell and returns new output or completion.\n{}",
                 codex_code_mode::PUBLIC_TOOL_NAME,
-                codex_code_mode::build_wait_tool_description().trim()
+                codex_code_mode::build_wait_tool_description(default_max_output_tokens).trim()
             )
         }),
         strict: false,
@@ -76,13 +77,19 @@ mod tests {
     #[test]
     fn create_wait_tool_matches_expected_spec() {
         assert_eq!(
-            create_wait_tool(/*description_override*/ None, /*parameters_override*/ None),
+            create_wait_tool(
+                /*description_override*/ None,
+                /*parameters_override*/ None,
+                codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
+            ),
             ToolSpec::Function(ResponsesApiTool {
                 name: codex_code_mode::WAIT_TOOL_NAME.to_string(),
                 description: format!(
                     "Waits on a yielded `{}` cell and returns new output or completion.\n{}",
                     codex_code_mode::PUBLIC_TOOL_NAME,
-                    codex_code_mode::build_wait_tool_description().trim()
+                    codex_code_mode::build_wait_tool_description(
+                        codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL
+                    ).trim()
                 ),
                 strict: false,
                 defer_loading: None,

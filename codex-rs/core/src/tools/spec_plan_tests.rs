@@ -2596,6 +2596,39 @@ async fn code_mode_only_exposes_code_executor_and_hides_nested_tools() {
 }
 
 #[tokio::test]
+async fn code_mode_output_token_limit_matches_exec_and_wait_descriptions() {
+    for (history_limit, code_mode_limit, expected) in [
+        (None, None, 10_000),
+        (Some(24_000), None, 24_000),
+        (Some(24_000), Some(12_345), 12_345),
+        (Some(24_000), Some(0), 0),
+    ] {
+        let plan = probe(|turn| {
+            set_features(turn, &[Feature::CodeMode]);
+            update_config(turn, |config| {
+                config.tool_output_token_limit = history_limit;
+                config.code_mode.default_max_output_tokens = code_mode_limit;
+            });
+        })
+        .await;
+        let ToolSpec::Freeform(exec) = plan.visible_spec(codex_code_mode::PUBLIC_TOOL_NAME) else {
+            panic!("expected code mode exec tool");
+        };
+        let ToolSpec::Function(wait) = plan.visible_spec(codex_code_mode::WAIT_TOOL_NAME) else {
+            panic!("expected code mode wait tool");
+        };
+        let message = format!("Defaults to {expected} tokens.");
+        assert!(exec.description.contains(&message));
+        assert!(wait.description.contains(&message));
+        let parameters = serde_json::to_value(&wait.parameters).expect("wait tool parameters");
+        assert_eq!(
+            parameters["properties"]["max_tokens"]["description"],
+            format!("Output token budget for this wait call. {message}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn code_mode_config_updates_exec_description() {
     for (configured_yield_time_ms, expected_yield_time_ms) in
         [(None, 30_000), (Some(10_000), 10_000)]

@@ -664,6 +664,34 @@ async fn load_config_resolves_update_plan_enabled() -> std::io::Result<()> {
 }
 
 #[tokio::test]
+async fn code_mode_output_token_limit_inherits_only_when_unset() -> std::io::Result<()> {
+    let codex_home = tempdir()?;
+    for (source, expected) in [
+        ("", None),
+        ("# tool_output_token_limit = 24000", None),
+        ("tool_output_token_limit = 24000", Some(24_000)),
+        ("tool_output_token_limit = 0", Some(0)),
+        (
+            "[features.code_mode]\ndefault_max_output_tokens = 5432",
+            Some(5432),
+        ),
+        (
+            "tool_output_token_limit = 24000\n[features.code_mode]\nenabled = true\ndefault_max_output_tokens = 0",
+            Some(0),
+        ),
+    ] {
+        let config = Config::load_from_base_config_with_overrides(
+            toml::from_str(source).expect("valid output budget settings"),
+            ConfigOverrides::default(),
+            codex_home.abs(),
+        )
+        .await?;
+        assert_eq!(config.code_mode_output_token_limit(), expected, "{source}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_code_mode_config() -> std::io::Result<()> {
     let codex_home = tempdir()?;
     let config_toml: ConfigToml = toml::from_str(

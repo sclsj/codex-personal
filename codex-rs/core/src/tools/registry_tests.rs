@@ -579,7 +579,9 @@ async fn code_mode_wait_does_not_expose_default_hook_payloads() {
     let output = crate::tools::context::FunctionToolOutput::from_text("ok".to_string(), Some(true));
 
     let wait = crate::tools::handlers::CodeModeWaitHandler::new(
-        /*description_override*/ None, /*parameters_override*/ None,
+        /*description_override*/ None,
+        /*parameters_override*/ None,
+        codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
     );
     let wait_invocation = test_invocation(
         Arc::new(session),

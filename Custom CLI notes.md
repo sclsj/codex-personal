@@ -1,5 +1,25 @@
 # Personal Codex CLI
 
+## Code Mode output budgets
+
+Set a shared budget near the top of `config.toml`, before any section headers.
+
+```toml
+tool_output_token_limit = 24000
+```
+
+Each `functions.exec` result and each `functions.wait` result inherits this limit
+independently. All the text emitted together shares one budget. A call can override
+its own budget with `// @exec: {"max_output_tokens": 12000}` on the first line or
+with `max_tokens` on a wait. Nested commands keep their own explicit limits.
+The history policy can still trim output from a call that requests more.
+
+To use a separate default for Code Mode, set `default_max_output_tokens` in
+`[features.code_mode]`. If you already have `code_mode = true` under `[features]`,
+replace that entry with the table and include `enabled = true` in it.
+With both limits unset, each exec and wait defaults to 10,000 tokens, and history
+uses the model's policy. Restart the CLI and any shared daemon after editing.
+
 ## Reporting a different OpenAI client version
 
 For one interactive launch with Astra 6.3, run the patched executable with

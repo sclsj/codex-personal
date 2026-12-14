@@ -661,6 +661,12 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "default_max_output_tokens": {
+          "description": "Default output budget per Code Mode exec or wait call. Inherits `tool_output_token_limit` when set, otherwise 10000 tokens.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "direct_only_tool_namespaces": {
           "description": "Exact tool namespaces to expose only as direct model tools. These tools bypass deferral, remain top-level in code-mode-only sessions, and are omitted from the nested code-mode tool surface.",
           "items": {

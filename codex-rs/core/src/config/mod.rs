@@ -1244,6 +1244,7 @@ const DEFAULT_CODE_MODE_EXEC_YIELD_TIME_MS: u64 = 30_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeModeConfig {
     pub default_exec_yield_time_ms: u64,
+    pub default_max_output_tokens: Option<usize>,
     /// Show handler duration, code-mode host duration, and harness overhead
     /// in each code-mode cell response.
     /// Experimental: this option and the response format may change or be removed.
@@ -1259,6 +1260,7 @@ impl Default for CodeModeConfig {
     fn default() -> Self {
         Self {
             default_exec_yield_time_ms: DEFAULT_CODE_MODE_EXEC_YIELD_TIME_MS,
+            default_max_output_tokens: None,
             experimental_show_cell_overhead: false,
             tool_input_schema_max_bytes: None,
             excluded_tool_namespaces: Vec::new(),
@@ -1681,6 +1683,13 @@ async fn config_toml_from_layers(layers: &ConfigLayerStack) -> std::io::Result<C
 }
 
 impl Config {
+    /// Leave the host and client defaults intact when neither budget was configured.
+    pub(crate) fn code_mode_output_token_limit(&self) -> Option<usize> {
+        self.code_mode
+            .default_max_output_tokens
+            .or(self.tool_output_token_limit)
+    }
+
     /// Capture storage and sync preparation use one session-static rollout choice.
     pub(crate) fn guardian_context_budgeting(&self) -> codex_guardian_context::ContextBudgeting {
         if self.guardian_sync_elastic_budget.is_some() {
@@ -2836,6 +2845,7 @@ fn resolve_code_mode_config(config_toml: &ConfigToml) -> CodeModeConfig {
         default_exec_yield_time_ms: base
             .and_then(|config| config.default_exec_yield_time_ms)
             .unwrap_or(DEFAULT_CODE_MODE_EXEC_YIELD_TIME_MS),
+        default_max_output_tokens: base.and_then(|config| config.default_max_output_tokens),
         experimental_show_cell_overhead: base
             .and_then(|config| config.experimental_show_cell_overhead)
             .unwrap_or_default(),

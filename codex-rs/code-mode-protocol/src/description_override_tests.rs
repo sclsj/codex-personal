@@ -34,13 +34,14 @@ fn exec_override_renders_only_known_literal_placeholders() {
             &[],
             &BTreeMap::new(),
             /*default_exec_yield_time_ms*/ 4567,
+            /*default_max_output_tokens*/ 24_000,
             /*code_mode_only*/ false,
             image_detail_visibility,
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             Some(&CodeModeToolMessages {
                 exec: Some(ToolMessage {
-                    description: Some(" \nDefaults to 10000 ms. {{ default_exec_yield_time_ms }} ms.\n{{ image_helper }}\n{{ unknown }} {{default_exec_yield_time_ms}}\t ".to_string()),
+                    description: Some(" \nDefaults to 10000 ms. {{ default_exec_yield_time_ms }} ms. {{ default_max_output_tokens }} tokens.\n{{ image_helper }}\n{{ unknown }} {{default_exec_yield_time_ms}}\t ".to_string()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -50,7 +51,7 @@ fn exec_override_renders_only_known_literal_placeholders() {
         assert_eq!(
             description,
             format!(
-                " \nDefaults to 10000 ms. 4567 ms.\n{image_helper}\n{{{{ unknown }}}} {{{{default_exec_yield_time_ms}}}}\t \n\n{DEFERRED_NESTED_TOOLS_GUIDANCE}"
+                " \nDefaults to 10000 ms. 4567 ms. 24000 tokens.\n{image_helper}\n{{{{ unknown }}}} {{{{default_exec_yield_time_ms}}}}\t \n\n{DEFERRED_NESTED_TOOLS_GUIDANCE}"
             ),
         );
     }
@@ -65,6 +66,7 @@ fn exec_override_preserves_empty_and_whitespace_only_text() {
                 &[],
                 &BTreeMap::new(),
                 crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
                 /*code_mode_only*/ true,
                 ImageDetailVisibility::Visible,
                 DeferredToolDiscovery::Catalog,
@@ -158,6 +160,7 @@ fn exec_override_preserves_runtime_sections() {
                 &deferred_tools,
                 &BTreeMap::new(),
                 crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
                 code_mode_only,
                 ImageDetailVisibility::Visible,
                 DeferredToolDiscovery::Catalog,
@@ -207,6 +210,7 @@ fn ranked_search_guidance_honors_overrides() {
                 &deferred_tools,
                 &BTreeMap::new(),
                 crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
                 code_mode_only,
                 ImageDetailVisibility::Visible,
                 DeferredToolDiscovery::RankedSearch,
@@ -243,6 +247,7 @@ fn mcp_types_stay_stable_when_a_deferred_tool_changes_its_output_schema() {
             std::slice::from_ref(tool),
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             /*code_mode_only*/ true,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,
@@ -288,6 +293,7 @@ fn nested_guidance_survives_catalog_changes_and_respects_overrides() {
             tools,
             &BTreeMap::new(),
             crate::DEFAULT_EXEC_YIELD_TIME_MS,
+            crate::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             code_mode_only,
             ImageDetailVisibility::Visible,
             DeferredToolDiscovery::Catalog,

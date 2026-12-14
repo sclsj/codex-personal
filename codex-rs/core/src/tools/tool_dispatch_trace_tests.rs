@@ -293,7 +293,9 @@ async fn missing_code_mode_wait_traces_only_the_wait_tool_call() -> anyhow::Resu
     attach_test_trace(&mut session, &turn, temp.path())?;
 
     let registry = ToolRegistry::with_handler_for_test(Arc::new(CodeModeWaitHandler::new(
-        /*description_override*/ None, /*parameters_override*/ None,
+        /*description_override*/ None,
+        /*parameters_override*/ None,
+        codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
     )));
     let session = Arc::new(session);
     let turn = Arc::new(turn);

@@ -41,6 +41,9 @@ pub struct CodeModeConfigToml {
     /// Default yield timeout for code-mode exec calls, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_exec_yield_time_ms: Option<u64>,
+    /// Default output budget per Code Mode exec or wait call. Inherits `tool_output_token_limit` when set, otherwise 10000 tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_max_output_tokens: Option<usize>,
     /// Show handler duration, code-mode host duration, and harness overhead
     /// in each code-mode cell response.
     /// Experimental: this option and the response format may change or be removed.

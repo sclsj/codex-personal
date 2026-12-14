@@ -1124,12 +1124,17 @@ fn register_code_mode_executors(
         && features.enabled(Feature::IncrementalTools)
         && features.enabled(Feature::IncrementalExecTools)
         && tool_mode == ToolMode::CodeModeOnly;
+    let default_max_output_tokens = turn_context
+        .config
+        .code_mode_output_token_limit()
+        .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL);
     let (exec_description, exec_definitions) =
         codex_code_mode::build_exec_tool_description_and_definitions(
             &enabled_tools,
             &deferred_tools,
             &namespace_descriptions,
             turn_context.config.code_mode.default_exec_yield_time_ms,
+            default_max_output_tokens,
             tool_mode == ToolMode::CodeModeOnly,
             image_detail_visibility,
             deferred_tool_discovery,
@@ -1145,6 +1150,7 @@ fn register_code_mode_executors(
     registry.prepend_trusted(Arc::new(CodeModeWaitHandler::new(
         model_messages.code_mode_wait_description_override(),
         model_messages.code_mode_wait_parameters_override(),
+        default_max_output_tokens,
     )));
     registry.prepend_trusted(Arc::new(execute_handler));
 

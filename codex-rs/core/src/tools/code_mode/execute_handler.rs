@@ -50,6 +50,10 @@ impl CodeModeExecuteHandler {
             session,
             turn: Arc::clone(&step_context.turn),
         };
+        // Use the same budget whether the host renders the output or Core does.
+        let max_output_tokens = args
+            .max_output_tokens
+            .or(exec.turn.config.code_mode_output_token_limit());
         let code_mode_input_schema_max_bytes = step_context
             .turn
             .config
@@ -87,7 +91,7 @@ impl CodeModeExecuteHandler {
                     enabled_tools,
                     source: args.code.clone(),
                     yield_time_ms: args.yield_time_ms,
-                    max_output_tokens: args.max_output_tokens,
+                    max_output_tokens,
                 },
                 Arc::clone(&step_context),
             )
@@ -164,7 +168,7 @@ impl CodeModeExecuteHandler {
         Ok(handle_runtime_response(
             &step_context.settings.model_info,
             response,
-            args.max_output_tokens,
+            max_output_tokens,
             exec.session.services.code_mode_service.output_truncation(),
             wall_time,
             exec.turn.config.code_mode.experimental_show_cell_overhead,
