@@ -116,7 +116,12 @@ try {
   await submit('/fork');
   await see('Where should the forked conversation run?');
   await key('Escape');
-  await wait('cleared composer', s => !s.includes('/fork') && !s.includes('Where should'));
+  // A startup tip can mention /fork even after Escape has cleared the input.
+  await wait('cleared composer', s => {
+    const composer = s.split('\n').findLast(line => line.trimStart().startsWith('›'));
+    return composer?.trim() === '› Ask Codex to do anything' &&
+      !s.includes('Where should the forked conversation run?');
+  });
   await submit('/side side-prompt-marker');
   await see('response-marker-4');
   await key('Right');
