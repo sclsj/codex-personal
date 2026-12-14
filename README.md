@@ -1,3 +1,20 @@
+## Personal macOS build
+
+[Build personal Codex for Apple silicon](https://github.com/sclsj/codex-personal/actions/workflows/personal-macos.yml) runs on pushes that change `codex-rs/`, `.cargo/`, or the personal build workflow and scripts on `auto-resume-usage-limit-*` branches. Use **Run workflow** to build a branch manually. A new build supersedes an unfinished run on the same branch. Each build uses private GitHub Actions macOS minutes.
+
+Download **codex-personal-aarch64-apple-darwin** from a successful run within seven days. Unzip it, then run these commands in the extracted folder to check and try the package without changing the managed installation.
+
+```sh
+shasum -a 256 -c *.tar.gz.sha256 &&
+  mkdir codex-personal &&
+  tar -xzf *.tar.gz -C codex-personal &&
+  ./codex-personal/bin/codex --version
+```
+
+Keep the whole folder together. The workflow compiles the personalized CLI from the selected commit and reuses the matching, checksum-verified upstream helpers, ripgrep and voice resources. The custom CLI is not notarized. When updating the upstream release, update `PACKAGE_VERSION` and `PACKAGE_SHA256` in [the workflow](.github/workflows/personal-macos.yml) together.
+
+---
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
