@@ -47,6 +47,11 @@ const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 /// manager owns refresh policy, cache behavior, and catalog merging; it calls
 /// this endpoint only when it decides a remote refresh should happen.
 pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
+    /// Version used for both remote discovery and cache eligibility.
+    fn client_version(&self) -> String {
+        crate::client_version_to_whole()
+    }
+
     /// Return an endpoint whose requests and identity use this catalog originator.
     fn for_originator(
         &self,
@@ -479,7 +484,7 @@ impl OpenAiModelsManager {
             remote_models: RwLock::new(CatalogState::bundled(ModelsCacheEntry {
                 fetched_at: Utc::now(),
                 etag: None,
-                client_version: Some(crate::client_version_to_whole()),
+                client_version: Some(endpoint_client.client_version()),
                 identity: endpoint_client.identity(),
                 models: load_remote_models_from_file().unwrap_or_default(),
             })),
@@ -748,7 +753,7 @@ impl OpenAiModelsManager {
         {
             if let Some(cache) = self.settings.cache.as_ref()
                 && let Err(err) = cache
-                    .refresh_ttl(&crate::client_version_to_whole(), &identity, &etag)
+                    .refresh_ttl(&self.endpoint_client.client_version(), &identity, &etag)
                     .await
             {
                 error!("failed to renew cache TTL: {err}");
@@ -833,7 +838,7 @@ impl OpenAiModelsManager {
         http_client_factory: &HttpClientFactory,
         mode: CatalogLoadMode,
     ) -> CoreResult<()> {
-        let client_version = crate::client_version_to_whole();
+        let client_version = self.endpoint_client.client_version();
         let request_identity = self.endpoint_client.identity();
         let ModelsEndpointResponse {
             models,
@@ -1010,7 +1015,7 @@ impl OpenAiModelsManager {
         };
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
-        let client_version = crate::client_version_to_whole();
+        let client_version = self.endpoint_client.client_version();
         info!(client_version, "models cache: evaluating cache eligibility");
         let Some(identity) = self.endpoint_client.identity() else {
             return false;

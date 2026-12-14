@@ -410,6 +410,34 @@ impl TruncationPolicyConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, TS, JsonSchema)]
 pub struct ClientVersion(pub i32, pub i32, pub i32);
 
+impl fmt::Display for ClientVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+impl FromStr for ClientVersion {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "expected a release version such as 0.177.4";
+        let mut parts = value.split('.');
+        let mut component = || {
+            parts
+                .next()
+                .ok_or(INVALID)?
+                .parse::<i32>()
+                .map_err(|_| INVALID)
+        };
+        let version = Self(component()?, component()?, component()?);
+        // Keep request headers and the catalog query in canonical dotted form.
+        if version.0 < 0 || version.1 < 0 || version.2 < 0 || version.to_string() != value {
+            return Err(INVALID);
+        }
+        Ok(version)
+    }
+}
+
 const fn default_effective_context_window_percent() -> i64 {
     95
 }

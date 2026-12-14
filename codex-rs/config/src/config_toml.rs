@@ -434,6 +434,9 @@ pub struct ConfigToml {
     /// Base URL override for the built-in `openai` model provider.
     pub openai_base_url: Option<String>,
 
+    /// Client version reported for built-in OpenAI model discovery and inference (MAJOR.MINOR.PATCH).
+    pub openai_client_version: Option<String>,
+
     /// Machine-local realtime audio device preferences used by realtime voice.
     #[serde(default)]
     pub audio: Option<RealtimeAudioToml>,

@@ -8846,6 +8846,10 @@
       "description": "Base URL override for the built-in `openai` model provider.",
       "type": "string"
     },
+    "openai_client_version": {
+      "description": "Client version reported for built-in OpenAI model discovery and inference (MAJOR.MINOR.PATCH).",
+      "type": "string"
+    },
     "orchestrator": {
       "allOf": [
         {

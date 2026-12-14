@@ -1,5 +1,33 @@
 # Personal Codex CLI
 
+## Reporting a different OpenAI client version
+
+For one interactive launch with Astra 6.3, run the patched executable with
+
+```sh
+codex --report-version 0.177.4 -m gpt-6.3-astra -c 'model_reasoning_effort="max"'
+```
+
+For daily use with the shared daemon, put the following line at the top level of
+the relevant profile's `config.toml`, before any section headers. Use the patched
+binary for both the CLI and the daemon. Restart the daemon after changing the
+setting so it reloads its model catalog.
+
+```toml
+openai_client_version = "0.177.4"
+```
+
+The flag overrides the file for one invocation. Interactive launches with the
+flag use an embedded server, so other clients keep their existing settings.
+The built-in OpenAI provider sends this version in its `version` header and
+`/models?client_version=…` query. The model cache is checked against the same version.
+Use the built-in provider without a static `model_catalog_json` override for live
+discovery. The older `codex-astra` launcher selects its own provider and static catalog.
+
+Removing the setting restores the build version on the next startup. The
+User-Agent, `--version`, updates, account access and supported features still
+depend on the actual installation and account.
+
 ## Installation of 0.170.0 — 2026-11-18
 
 Jin authorized installation after the source and runtime checks below. The official `rust-v0.170.0` arm64 macOS package archive was downloaded and verified against the GitHub release asset SHA-256 `975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893`. Its main executable was replaced with the tested custom build, SHA-256 `8a8d2fa7526a215c5381a7a1d8acc430728706af113dd04287d9f391cd480329`; its matching code-mode host, exec server, ripgrep, and voice resources were retained. The assembled 42-file package and checksums are in `Build/Installation 2026-11-18/`. The matching 0.170.0 code-mode helper passed the local-only 31-second command smoke check in 31.3 seconds with exactly two mock model requests.

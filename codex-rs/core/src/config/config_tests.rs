@@ -81,6 +81,7 @@ use codex_model_provider::ProviderCapabilities;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::WireApi;
+use codex_model_provider_info::built_in_model_providers;
 use codex_models_manager::bundled_models_response;
 use codex_network_proxy::NetworkMode;
 use codex_prompts::ResolvedMessage;
@@ -1208,6 +1209,57 @@ region = "us-west-2"
             .and_then(|aws| aws.region.as_deref()),
         Some("us-west-2")
     );
+}
+
+#[tokio::test]
+async fn openai_client_version_only_changes_the_builtin_provider_version() {
+    let home = tempdir().expect("tempdir");
+    let cfg = toml::from_str::<ConfigToml>(
+        r#"
+openai_client_version = "0.177.4"
+
+[model_providers.local]
+name = "Local"
+base_url = "http://127.0.0.1:9999"
+http_headers = { version = "custom" }
+"#,
+    )
+    .expect("parse config");
+    let config =
+        Config::load_from_base_config_with_overrides(cfg, ConfigOverrides::default(), home.abs())
+            .await
+            .expect("load config");
+    let mut expected = built_in_model_providers(None)
+        .remove("openai")
+        .expect("OpenAI");
+    expected
+        .http_headers
+        .as_mut()
+        .unwrap()
+        .insert("version".into(), "0.177.4".into());
+    assert_eq!(config.model_provider, expected);
+    assert_eq!(
+        config.model_providers["local"]
+            .http_headers
+            .as_ref()
+            .unwrap()["version"]
+            .as_str(),
+        "custom"
+    );
+}
+
+#[tokio::test]
+async fn openai_client_version_rejects_invalid_configuration() {
+    let home = tempdir().expect("tempdir");
+    let cfg = ConfigToml {
+        openai_client_version: Some("0.177.4&extra=true".to_string()),
+        ..Default::default()
+    };
+    let error =
+        Config::load_from_base_config_with_overrides(cfg, ConfigOverrides::default(), home.abs())
+            .await
+            .expect_err("invalid versions must not reach the provider");
+    assert!(error.to_string().contains("openai_client_version"));
 }
 
 #[tokio::test]

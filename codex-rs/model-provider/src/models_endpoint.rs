@@ -294,6 +294,13 @@ impl OpenAiModelsEndpoint {
 }
 
 impl ModelsEndpointClient for OpenAiModelsEndpoint {
+    fn client_version(&self) -> String {
+        self.provider_info
+            .openai_client_version()
+            .map(|version| version.to_string())
+            .unwrap_or_else(codex_models_manager::client_version_to_whole)
+    }
+
     fn for_originator(
         &self,
         originator: ModelCatalogOriginator,

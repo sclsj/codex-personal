@@ -106,6 +106,7 @@ use codex_memories_write::clear_memory_roots_contents;
 use codex_models_manager::bundled_models_response;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::auth::AuthMode;
+use codex_protocol::openai_models::ClientVersion;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::user_input::UserInput;
 use codex_terminal_detection::TerminalName;
@@ -131,6 +132,12 @@ struct MultitoolCli {
 
     #[clap(flatten)]
     pub feature_toggles: FeatureToggles,
+
+    /// Report this client version for model discovery and built-in OpenAI requests.
+    /// Overrides openai_client_version for this launch and uses the embedded server
+    /// for interactive sessions. The installed version shown by --version stays the same.
+    #[arg(long, global = true, value_name = "MAJOR.MINOR.PATCH")]
+    report_version: Option<ClientVersion>,
 
     #[clap(flatten)]
     remote: InteractiveRemoteOptions,
@@ -1064,11 +1071,17 @@ async fn dispatch_cli(
     let MultitoolCli {
         config_overrides: mut root_config_overrides,
         feature_toggles,
+        report_version,
         remote,
         mut interactive,
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
+    if let Some(version) = report_version {
+        root_config_overrides
+            .raw_overrides
+            .push(format!(r#"openai_client_version="{version}""#));
+    }
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
         .codex_self_exe
@@ -1112,7 +1125,18 @@ async fn dispatch_cli(
         profile_v2_for_subcommand(&interactive, subcommand)?;
     }
 
-    let launch_tui = move |interactive, remote, auth_token_env, arg0_paths| async move {
+    let launch_tui = move |mut interactive: TuiCli,
+                           remote: Option<String>,
+                           auth_token_env,
+                           arg0_paths| async move {
+        if report_version.is_some() {
+            // A shared server has already chosen its provider and model catalog.
+            anyhow::ensure!(
+                remote.is_none(),
+                "--report-version cannot change a remote server. Set openai_client_version on the server instead."
+            );
+            interactive.no_daemon = true;
+        }
         let exit_info =
             run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())
@@ -3006,6 +3030,7 @@ enabled = true
             config_overrides: mut root_overrides,
             subcommand,
             feature_toggles: _,
+            report_version: _,
             remote: _,
         } = cli;
         interactive
@@ -3043,6 +3068,7 @@ enabled = true
             config_overrides: mut root_overrides,
             subcommand,
             feature_toggles: _,
+            report_version: _,
             remote: _,
         } = cli;
         interactive
@@ -3087,6 +3113,7 @@ enabled = true
             config_overrides: root_overrides,
             subcommand,
             feature_toggles: _,
+            report_version: _,
             remote: _,
         } = cli;
 

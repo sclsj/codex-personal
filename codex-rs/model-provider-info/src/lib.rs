@@ -17,6 +17,7 @@ use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::EnvVarError;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::openai_models::ClientVersion;
 use codex_utils_redacted_string::RedactedString;
 use http::HeaderMap;
 use http::header::HeaderName;
@@ -708,6 +709,14 @@ other non-default provider fields are not supported"
             .unwrap_or(provider_id == OPENAI_PROVIDER_ID)
     }
 
+    /// Use the built-in provider's version header for the matching catalog request.
+    pub fn openai_client_version(&self) -> Option<ClientVersion> {
+        if !self.is_openai() || !self.include_internal_metadata {
+            return None;
+        }
+        self.http_headers.as_ref()?.get("version")?.parse().ok()
+    }
+
     pub fn is_openai(&self) -> bool {
         self.name == OPENAI_PROVIDER_NAME
     }
@@ -759,8 +768,21 @@ pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
 pub fn built_in_model_providers(
     openai_base_url: Option<String>,
 ) -> HashMap<String, ModelProviderInfo> {
+    built_in_model_providers_with_version(openai_base_url, /*client_version*/ None)
+}
+
+pub fn built_in_model_providers_with_version(
+    openai_base_url: Option<String>,
+    client_version: Option<ClientVersion>,
+) -> HashMap<String, ModelProviderInfo> {
     use ModelProviderInfo as P;
-    let openai_provider = P::create_openai_provider(openai_base_url);
+    let mut openai_provider = P::create_openai_provider(openai_base_url);
+    if let Some(version) = client_version {
+        openai_provider
+            .http_headers
+            .get_or_insert_default()
+            .insert("version".to_string(), version.to_string().into());
+    }
     let amazon_bedrock_provider = P::create_amazon_bedrock_provider(/*aws*/ None);
     let amazon_bedrock_runtime_provider =
         P::create_amazon_bedrock_runtime_provider(/*aws*/ None);

@@ -20,6 +20,7 @@ use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::built_in_model_providers_with_version;
 use codex_model_provider_info::merge_configured_model_providers;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_json_to_toml::json_to_toml;
@@ -386,7 +387,10 @@ impl ConfigManager {
                 // Managed overrides must receive the same built-in defaults as startup config.
                 // OpenAI's inference URL belongs to the retained session, not the catalog override.
                 let mut provider = merge_configured_model_providers(
-                    built_in_model_providers(current.model_provider.base_url.clone()),
+                    built_in_model_providers_with_version(
+                        current.model_provider.base_url.clone(),
+                        current.model_provider.openai_client_version(),
+                    ),
                     HashMap::from([(current.model_provider_id.clone(), provider)]),
                 )
                 .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?
