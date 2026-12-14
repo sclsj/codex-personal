@@ -41,6 +41,11 @@ use tokio::time::sleep;
 const MULTI_AGENT_V1_NAMESPACE: &str = "multi_agent_v1";
 const MULTI_AGENT_V2_NAMESPACE: &str = "collaboration";
 const SPAWN_AGENT_TOOL_NAME: &str = "spawn_agent";
+const WAIT_AGENT_TIMEOUT_DESCRIPTION: &str = concat!(
+    "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. ",
+    "Use -1 for no timeout: return on an agent message, completion, new user input, or cancellation. ",
+    "Prefer -1 when only waiting for work, or a long timeout when a deadline matters; avoid repeated short polls.",
+);
 
 fn spawn_agent_description(body: &Value, namespace: &str) -> Option<String> {
     namespace_child_tool(body, namespace, SPAWN_AGENT_TOOL_NAME)
@@ -492,7 +497,7 @@ async fn multi_agent_v2_wait_guidance_uses_overridable_developer_instructions(
         wait_agent_tool
             .pointer("/parameters/properties/timeout_ms/description")
             .and_then(Value::as_str),
-        Some("Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.")
+        Some(WAIT_AGENT_TIMEOUT_DESCRIPTION)
     );
 
     Ok(())
@@ -668,7 +673,7 @@ async fn multi_agent_v2_cold_resume_refreshes_legacy_usage_hints_once(
                 wait_agent_tool
                     .pointer("/parameters/properties/timeout_ms/description")
                     .and_then(Value::as_str),
-                Some("Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.")
+                Some(WAIT_AGENT_TIMEOUT_DESCRIPTION)
             );
         }
     }
@@ -861,7 +866,7 @@ wait_agent_enabled = {wait_agent_enabled}
         request
             .message_input_texts("developer")
             .iter()
-            .any(|message| { message.contains("call `wait_agent` with `timeout_ms: -1`",) }),
+            .any(|message| message.contains("call `wait_agent` with `timeout_ms: -1`")),
         wait_agent_enabled
     );
 
