@@ -2,6 +2,39 @@
 
 use super::*;
 use pretty_assertions::assert_eq;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+#[test]
+fn tmux_rewrap_counts_only_live_rows_above_the_cursor() {
+    let mut frame = Buffer::empty(Rect::new(0, 30, 120, 10));
+    for y in [31, 32, 36, 39] {
+        frame.set_string(0, y, "x".repeat(115), Style::default());
+    }
+    frame.set_string(0, 33, "x".repeat(80), Style::default());
+    let cursor = Position::new(2, 36);
+    assert_eq!(rewrapped_rows_before_cursor(&frame, cursor, 80), 2);
+    assert_eq!(rewrapped_rows_before_cursor(&frame, cursor, 120), 0);
+    assert_eq!(rewrapped_rows_before_cursor(&frame, cursor, 0), 0);
+    assert_eq!(
+        rewrapped_rows_before_cursor(&frame, Position::new(2, 29), 80),
+        0
+    );
+    assert_eq!(
+        rewrapped_rows_before_cursor(&frame, Position::new(96, 36), 80),
+        3
+    );
+}
+
+#[test]
+fn tmux_rewrap_keeps_wide_glyphs_together() {
+    let mut frame = Buffer::empty(Rect::new(0, 0, 12, 2));
+    frame.set_string(0, 0, "abc界def", Style::default());
+    assert_eq!(
+        rewrapped_rows_before_cursor(&frame, Position::new(0, 1), 4),
+        2
+    );
+}
 
 #[cfg(unix)]
 #[test]

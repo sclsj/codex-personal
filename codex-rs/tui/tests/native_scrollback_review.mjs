@@ -104,9 +104,15 @@ try {
   await delay(500);
   writeFileSync(path.join(home, 'prefix-visible.txt'), capture(false));
   if (scenario.startsWith('resize')) {
+    let step = 0;
     for (const [width, height] of [[80, 24], [100, 30], [120, 40], [80, 24]]) {
       tmux('resize-window', '-t', pane, '-x', String(width), '-y', String(height));
       await delay(350);
+      const history = capture(true);
+      writeFileSync(path.join(home, `resize-${++step}-${width}x${height}.txt`), history);
+      assert.equal(history.match(/streaming-prefix-sentinel/g)?.length ?? 0, 1,
+        `streamed prefix missing or duplicated during resize ${step} to ${width}x${height}`);
+      assert(history.includes('shell-prefix-sentinel'), 'shell history was erased during resize');
     }
   }
   release();

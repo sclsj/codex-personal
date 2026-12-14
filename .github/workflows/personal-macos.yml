@@ -78,7 +78,7 @@ jobs:
             usage_limit_retry_tests authoritative_completion native_history custom_terminal \
             generic_active_cell_flush_never_commits_stream_previews \
             active_cell_flush_preserves_stream_source_for_authoritative_completion \
-            native_resize_records_geometry_before_pending_history_is_flushed \
+            native_resize_records_geometry_before_pending_history_is_flushed append_resize tmux_rewrap \
             rendering_preferences_tests math_tests list_selection_view::tests \
             desktop_app_command_is_hidden_from_popup_and_lookup local_tip_pool_omits_desktop_app_promotion \
             palette
@@ -251,6 +251,9 @@ jobs:
             mkdir -p "$dest"
             for file in prefix-visible.txt final-visible.txt final-history.txt last-visible.txt results.json; do
               [ ! -f "$dir/$file" ] || cp "$dir/$file" "$dest/"
+            done
+            for file in "$dir"/resize-*.txt; do
+              [ ! -f "$file" ] || cp "$file" "$dest/"
             done
           done
 

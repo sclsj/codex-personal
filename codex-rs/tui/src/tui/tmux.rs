@@ -14,11 +14,56 @@ use std::time::Duration;
 use std::time::Instant;
 
 use itertools::Itertools;
+use ratatui::buffer::Buffer;
+use ratatui::buffer::CellWidth;
+use ratatui::layout::Position;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 1);
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(/*millis*/ 10);
 const MAX_PROBE_OUTPUT_BYTES: u64 = 4096;
 static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// A narrowed tmux pane wraps each painted row independently. Count only
+/// the new physical rows between the old inline viewport top and its cursor.
+/// Empty padding, the footer below the cursor and terminal history do not
+/// contribute to that distance.
+pub(super) fn rewrapped_rows_before_cursor(frame: &Buffer, cursor: Position, width: u16) -> u16 {
+    let area = frame.area;
+    if width == 0 || width >= area.width || !area.contains(cursor) {
+        return 0;
+    }
+    let width = usize::from(width);
+    let cursor_row = usize::from(cursor.y - area.y);
+    let mut extra = 0u16;
+    for (y, row) in frame
+        .content
+        .chunks_exact(usize::from(area.width))
+        .take(cursor_row + 1)
+        .enumerate()
+    {
+        let Some(last) = row.iter().rposition(|cell| cell.symbol() != " ") else {
+            continue;
+        };
+        let end = if y == cursor_row {
+            last.min(usize::from(cursor.x - area.x))
+        } else {
+            last
+        };
+        let mut x = 0;
+        let mut used = 0;
+        while x <= end {
+            // A wide glyph that straddles the margin moves to the next row.
+            let cols = usize::from(row[x].cell_width()).max(1);
+            if used != 0 && used + cols > width {
+                extra = extra.saturating_add(1);
+                used = 0;
+            }
+            used += cols;
+            x += cols;
+        }
+    }
+    extra
+}
 
 /// Capture policy for the current terminal setup, shared by fullscreen and overlays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

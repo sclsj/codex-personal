@@ -1909,9 +1909,28 @@ impl Tui {
             // Native inline layout must distinguish an unchanged successful CPR
             // from an unavailable CPR before applying its geometry fallback.
             if include_unmoved || cursor_pos.y != last_known_cursor_pos.y {
+                // tmux can split the old live preview above the cursor on a
+                // width shrink. Those extra rows move the cursor relative to
+                // the viewport, unlike the movement of the viewport itself.
+                let extra_rows = if include_unmoved
+                    && screen_size.width < last_known_screen_size.width
+                    && matches!(
+                        codex_terminal_detection::terminal_info().multiplexer,
+                        Some(codex_terminal_detection::Multiplexer::Tmux { .. })
+                    ) {
+                    tmux::rewrapped_rows_before_cursor(
+                        terminal.previous_buffer(),
+                        last_known_cursor_pos,
+                        screen_size.width,
+                    )
+                } else {
+                    0
+                };
                 let offset = Offset {
                     x: 0,
-                    y: cursor_pos.y as i32 - last_known_cursor_pos.y as i32,
+                    y: i32::from(cursor_pos.y)
+                        - i32::from(last_known_cursor_pos.y)
+                        - i32::from(extra_rows),
                 };
                 return Ok(Some(terminal.viewport_area.offset(offset)));
             }
