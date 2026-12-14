@@ -13,10 +13,14 @@ assert(astra, 'pinned upstream catalog is missing Astra 6.3');
 const home = mkdtempSync(join(tmpdir(), 'codex-version-'));
 const env = { ...process.env, CODEX_HOME: home, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' };
 for (const key of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_BASE_URL']) delete env[key];
+const execute = promisify(execFile);
 const run = async (...args) => {
-  const { stdout } = await promisify(execFile)(binary, args, {
+  const result = execute(binary, args, {
     cwd: home, env, timeout: 45000, maxBuffer: 16 * 1024 * 1024,
   });
+  // Non-interactive exec reads piped input in addition to the prompt argument.
+  result.child.stdin.end();
+  const { stdout } = await result;
   return stdout.trim();
 };
 
