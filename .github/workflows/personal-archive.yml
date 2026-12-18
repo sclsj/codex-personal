@@ -1,0 +1,97 @@
+name: Archive personal Codex releases
+run-name: Archive personal build ${{ inputs.run_id || github.event.workflow_run.id }}
+on:
+  workflow_run:
+    workflows: ["Build personal Codex for Apple silicon", "Rebuild historical personal Codex"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful personal macOS workflow run ID
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: archive-personal-${{ inputs.run_id || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    if: >-
+      github.repository == 'sclsj/codex-personal' &&
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Never check out or execute the source or any file from the artifact here.
+      - name: Verify source and publish a versioned archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN" > run.json
+          jq -e --arg repo "$GH_REPO" '
+            .head_repository.full_name == $repo and .conclusion == "success" and
+            (.event == "push" or .event == "workflow_dispatch") and
+            (.head_branch | startswith("auto-resume-usage-limit-")) and
+            (.path == ".github/workflows/personal-macos.yml" or
+             (.path == ".github/workflows/personal-rebuild.yml" and .event == "workflow_dispatch"))
+          ' run.json >/dev/null
+          sha=$(jq -r .head_sha run.json)
+          kind=ci
+          if [[ "$(jq -r .path run.json)" == .github/workflows/personal-rebuild.yml ]]; then
+            sha=$(jq -r '.display_title | capture("^Rebuild Codex 0.170.0 at (?<sha>[0-9a-f]{40})$").sha' run.json)
+            kind=rebuild
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GH_REPO/commits/$sha" > commit.json
+          test "$(jq -r .sha commit.json)" = "$sha"
+          day=$(jq -r '.commit.author.date[:10]' commit.json)
+          gh api "repos/$GH_REPO/actions/runs/$RUN/artifacts" > artifacts.json
+          read -r id digest < <(jq -r '
+            [.artifacts[] | select(.name == "codex-personal-aarch64-apple-darwin" and (.expired | not))]
+            | select(length == 1) | .[0] | [.id,.digest] | @tsv' artifacts.json)
+          [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > package.zip
+          echo "${digest#sha256:}  package.zip" | sha256sum -c -
+          archive="codex-personal-0.170.0-${sha:0:12}-aarch64-apple-darwin.tar.gz"
+          unzip -p package.zip "$archive" > payload.tar.gz
+          mv payload.tar.gz "$archive"
+          unzip -p package.zip "$archive.sha256" > expected
+          sha256sum "$archive" > "$archive.sha256"
+          cmp expected "$archive.sha256"
+          tar -xOzf "$archive" ./codex-package.json |
+            jq -e --arg sha "$sha" '.customBuild == $sha and .version == "0.170.0" and .target == "aarch64-apple-darwin"' >/dev/null
+          tag="personal-0.170.0-${sha:0:12}"
+          if gh release view "$tag" --json url; then
+            echo "Keeping existing release $tag"
+            exit 0
+          fi
+          {
+            echo "Apple silicon macOS package from commit $sha."
+            echo
+            if [[ $kind == rebuild ]]; then
+              echo "Historical rebuild. Passed the CLI version, architecture and Code Mode smoke checks. Original local binaries and the full regression suite are outside this rebuild."
+            else
+              echo "Archived from the successful personal macOS CI build."
+            fi
+            echo
+            echo "[Build and checks](https://github.com/$GH_REPO/actions/runs/$RUN)"
+            echo
+            echo "Verify the download in a clean directory with shasum -a 256 -c $archive.sha256"
+          } > notes.md
+          gh release create "$tag" "$archive" "$archive.sha256" --target "$sha" \
+            --title "Codex 0.170.0 · $day · ${sha:0:12} ($kind)" \
+            --notes-file notes.md --prerelease --latest=false

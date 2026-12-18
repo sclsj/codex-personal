@@ -1,0 +1,126 @@
+name: Rebuild historical personal Codex
+run-name: Rebuild Codex 0.170.0 at ${{ inputs.source }}
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Historical source commit (November 21 rollback by default)
+        required: true
+        type: choice
+        default: '17d3cd2d5b8de873d00b67bbd80c511ada0a6751'
+        options:
+          - '17d3cd2d5b8de873d00b67bbd80c511ada0a6751'
+          - 'aba610dbf239c3f1bbe14baa47865916a098677b'
+          - '5ac1f88da8d5ca274e96713091347894cfd37f2b'
+          - '0407a697f66b82b8283a6432fb31432325773de6'
+          - 'a6e19cea2914337476fe24a281ef8b3a756803ea'
+          - '89a93ea7c524b79f16036da84740c738e071c028'
+          - 'b2d1db9d3b49ca56121017ee4356f7323f74fd72'
+          - 'c09106f5d70a76ad37fc9023271672463d3a6cd1'
+          - '26191b5c02db655256e21f32dd237b56c3644b42'
+          - 'ba7e68506024e66a6b87383b99c514249c976e36'
+          - '930990e710dea487f74b18bcb3d25357504788c8'
+          - '97e85e37d9de686900754b579a137aa09edfef5c'
+          - '9dce68e51ccfe3af75a46ff53e6cf96f472f6276'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-rebuild-${{ inputs.source }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'sclsj/codex-personal' && github.ref_name == github.event.repository.default_branch
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: codex-rs
+    env:
+      # Keep local Cargo settings intact. Limit parallelism on the 7 GB runner.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      STABLE_GIT_COMMIT: ${{ inputs.source }}
+      PACKAGE_VERSION: "0.170.0"
+      PACKAGE_SHA256: "975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893"
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Select historical source and retain the packaging helper
+        working-directory: .
+        run: |
+          [[ "$STABLE_GIT_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          cp .github/scripts/personal-macos-v8.sh "$RUNNER_TEMP/prepare-v8.sh"
+          git fetch --no-tags --depth=1 origin "$STABLE_GIT_COMMIT"
+          git checkout --detach "$STABLE_GIT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$STABLE_GIT_COMMIT"
+
+      - name: Check pinned toolchain and package version
+        run: |
+          rustc -vV | tee "$RUNNER_TEMP/rustc.txt"
+          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/rustc.txt"
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg v "$PACKAGE_VERSION" 'any(.packages[]; .name == "codex-cli" and .version == $v)'
+
+      - name: Fetch matching helpers and voice resources
+        run: |
+          curl --fail --location --silent --show-error --retry 4 \
+            "https://github.com/openai/codex/releases/download/rust-v$PACKAGE_VERSION/codex-package-aarch64-apple-darwin.tar.gz" \
+            -o "$RUNNER_TEMP/upstream.tar.gz"
+          echo "$PACKAGE_SHA256  $RUNNER_TEMP/upstream.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf "$RUNNER_TEMP/upstream.tar.gz" -C "$RUNNER_TEMP/package" --exclude bin/codex
+
+      - name: Cache Cargo dependencies and release build
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            codex-rs/target/release
+          key: personal-macos-15-arm64-v1-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/Cargo.lock', 'codex-rs/.cargo/config.toml', '.cargo/config.toml') }}
+
+      - name: Build the personalized CLI
+        run: |
+          bash "$RUNNER_TEMP/prepare-v8.sh"
+          cargo build --locked --release -p codex-cli --bin codex \
+            --config "$RUNNER_TEMP/v8.toml"
+
+      - name: Test and package the CLI
+        run: |
+          package="$RUNNER_TEMP/package"
+          install -m 755 target/release/codex "$package/bin/codex"
+          lipo "$package/bin/codex" -verify_arch arm64
+          jq --arg sha "$STABLE_GIT_COMMIT" '.customBuild = $sha' "$package/codex-package.json" > "$package/manifest.tmp"
+          mv "$package/manifest.tmp" "$package/codex-package.json"
+          "$package/bin/codex" --version | grep -Fx "codex-cli $PACKAGE_VERSION"
+          node core/tests/long_exec_wait_smoke.mjs "$package/bin/codex" --quick --code-mode
+
+          mkdir "$GITHUB_WORKSPACE/dist"
+          cd "$GITHUB_WORKSPACE/dist"
+          archive="codex-personal-$PACKAGE_VERSION-${STABLE_GIT_COMMIT:0:12}-aarch64-apple-darwin.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$package" .
+          shasum -a 256 "$archive" | tee "$archive.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload package and checksum
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codex-personal-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
