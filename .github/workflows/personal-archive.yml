@@ -52,7 +52,7 @@ jobs:
           sha=$(jq -r .head_sha run.json)
           kind=ci
           if [[ "$(jq -r .path run.json)" == .github/workflows/personal-rebuild.yml ]]; then
-            sha=$(jq -r '.display_title | capture("^Rebuild Codex 0.170.0 at (?<sha>[0-9a-f]{40})$").sha' run.json)
+            sha=$(jq -r '.display_title | capture("^Rebuild Codex (0[.]170[.]0 )?at (?<sha>[0-9a-f]{40})$").sha' run.json)
             kind=rebuild
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -66,15 +66,18 @@ jobs:
           [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > package.zip
           echo "${digest#sha256:}  package.zip" | sha256sum -c -
-          archive="codex-personal-0.170.0-${sha:0:12}-aarch64-apple-darwin.tar.gz"
+          archive=$(unzip -Z1 package.zip | grep -E '^codex-personal-0[.](163|170)[.]0-[0-9a-f]{12}-aarch64-apple-darwin[.]tar[.]gz$')
+          version=$(cut -d- -f3 <<< "$archive")
+          [[ "$version" == 0.163.0 || "$version" == 0.170.0 ]]
+          test "$archive" = "codex-personal-$version-${sha:0:12}-aarch64-apple-darwin.tar.gz"
           unzip -p package.zip "$archive" > payload.tar.gz
           mv payload.tar.gz "$archive"
           unzip -p package.zip "$archive.sha256" > expected
           sha256sum "$archive" > "$archive.sha256"
           cmp expected "$archive.sha256"
           tar -xOzf "$archive" ./codex-package.json |
-            jq -e --arg sha "$sha" '.customBuild == $sha and .version == "0.170.0" and .target == "aarch64-apple-darwin"' >/dev/null
-          tag="personal-0.170.0-${sha:0:12}"
+            jq -e --arg sha "$sha" --arg v "$version" '.customBuild == $sha and .version == $v and .target == "aarch64-apple-darwin"' >/dev/null
+          tag="personal-$version-${sha:0:12}"
           if gh release view "$tag" --json url; then
             echo "Keeping existing release $tag"
             exit 0
@@ -98,5 +101,5 @@ jobs:
             target=(--verify-tag)
           fi
           gh release create "$tag" "$archive" "$archive.sha256" "${target[@]}" \
-            --title "Codex 0.170.0 · $day · ${sha:0:12} ($kind)" \
+            --title "Codex $version · $day · ${sha:0:12} ($kind)" \
             --notes-file notes.md --prerelease --latest=false

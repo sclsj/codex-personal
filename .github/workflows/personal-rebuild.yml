@@ -1,5 +1,5 @@
 name: Rebuild historical personal Codex
-run-name: Rebuild Codex 0.170.0 at ${{ inputs.source }}
+run-name: Rebuild Codex at ${{ inputs.source }}
 on:
   workflow_dispatch:
     inputs:
@@ -22,6 +22,12 @@ on:
           - '930990e710dea487f74b18bcb3d25357504788c8'
           - '97e85e37d9de686900754b579a137aa09edfef5c'
           - '9dce68e51ccfe3af75a46ff53e6cf96f472f6276'
+          - '7b93f26e7ba38ab48db52d2bd0baa55e3c11c196'
+          - 'f32b0dc5cc4357c070adffcb356f87671d741c37'
+          - '739841226d49f8f7c50facd1e4d9cc4fd688105e'
+          - 'd70299c5668b802a4b40477cab46ed3da3ecb4f5'
+          - '00793ecce882899fe857c0ea766c48fc4f89d949'
+          - '583aa3bedcab1771c836fa363b6dd57c891d95ef'
 
 permissions:
   contents: read
@@ -51,8 +57,6 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       STABLE_GIT_COMMIT: ${{ inputs.source }}
-      PACKAGE_VERSION: "0.170.0"
-      PACKAGE_SHA256: "975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -67,6 +71,17 @@ jobs:
           git fetch --no-tags --depth=1 origin "$STABLE_GIT_COMMIT"
           git checkout --detach "$STABLE_GIT_COMMIT"
           test "$(git rev-parse HEAD)" = "$STABLE_GIT_COMMIT"
+
+      - name: Pin helpers for the checked-out CLI version
+        run: |
+          version=$(awk -F '"' '/^version = "/ {print $2; exit}' Cargo.toml)
+          case "$version" in
+            0.163.0) digest=b0344fc2e41f15e0071147e5869008047b8ff4bf2c4a8897975d3bae3f103b34 ;;
+            0.170.0) digest=975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893 ;;
+            *) echo "Unsupported package version" >&2; exit 1 ;;
+          esac
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PACKAGE_SHA256=$digest" >> "$GITHUB_ENV"
 
       - name: Check pinned toolchain and package version
         run: |
@@ -85,7 +100,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/upstream.tar.gz" -C "$RUNNER_TEMP/package" --exclude bin/codex
 
       - name: Cache Cargo dependencies and release build
-        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
             ~/.cargo/registry/index
@@ -96,7 +111,12 @@ jobs:
 
       - name: Build the personalized CLI
         run: |
-          bash "$RUNNER_TEMP/prepare-v8.sh"
+          if [[ "$PACKAGE_VERSION" == 0.170.0 ]]; then
+            bash "$RUNNER_TEMP/prepare-v8.sh"
+          else
+            # 0.163 resolves V8 from crates.io, with no git source override.
+            touch "$RUNNER_TEMP/v8.toml"
+          fi
           cargo build --locked --release -p codex-cli --bin codex \
             --config "$RUNNER_TEMP/v8.toml"
 
