@@ -92,6 +92,11 @@ jobs:
             echo
             echo "Verify the download in a clean directory with shasum -a 256 -c $archive.sha256"
           } > notes.md
-          gh release create "$tag" "$archive" "$archive.sha256" --target "$sha" \
+          target=(--target "$sha")
+          if tagged=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
+            test "$tagged" = "$sha"
+            target=(--verify-tag)
+          fi
+          gh release create "$tag" "$archive" "$archive.sha256" "${target[@]}" \
             --title "Codex 0.170.0 · $day · ${sha:0:12} ($kind)" \
             --notes-file notes.md --prerelease --latest=false
