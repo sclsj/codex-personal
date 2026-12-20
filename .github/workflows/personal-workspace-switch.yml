@@ -1,0 +1,73 @@
+name: Workspace switching and quota recovery
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["auto-resume-usage-limit-*"]
+    paths:
+      - ".github/workflows/personal-workspace-switch.yml"
+      - ".github/scripts/personal-macos-v8.sh"
+      - "codex-rs/app-server/**"
+      - "codex-rs/app-server-protocol/**"
+      - "codex-rs/login/**"
+      - "codex-rs/core/src/session/**"
+      - "codex-rs/core/src/tasks/**"
+      - "codex-rs/core/src/usage_limit_wait*.rs"
+      - "codex-rs/core/src/responses_retry.rs"
+      - "codex-rs/core/tests/usage_limit_resume.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace-switch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: codex-rs
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      RUST_TEST_THREADS: "2"
+      RUST_MIN_STACK: "8388608"
+      INSTA_UPDATE: "no"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare Apple silicon test environment
+        run: |
+          rustc -vV | grep -Fx "host: aarch64-apple-darwin"
+          if ! command -v protoc >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
+          fi
+          bash ../.github/scripts/personal-macos-v8.sh
+      - name: Reuse the personal macOS regression cache
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            codex-rs/target/debug
+          key: personal-tests-macos-15-arm64-v1-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/Cargo.lock', 'codex-rs/.cargo/config.toml', '.cargo/config.toml') }}
+      - name: Check managed workspace switching and empty-input turns
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-app-server --test all -- \
+            suite::v2::account::workspace_switching:: \
+            suite::v2::turn_start::turn_start_with_empty_input_runs_model_request \
+            | tee "$RUNNER_TEMP/workspace-tests.log"
+          grep -E 'workspace_switch_validates_and_preserves_managed_login.*success_and_refresh .*ok' "$RUNNER_TEMP/workspace-tests.log"
+          grep -F 'turn_start_with_empty_input_runs_model_request ... ok' "$RUNNER_TEMP/workspace-tests.log"
+      - name: Check original-turn retries and waiting subagents
+        if: ${{ !cancelled() }}
+        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-core --test usage_limit_resume
