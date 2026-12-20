@@ -10,11 +10,14 @@ on:
       - "codex-rs/app-server/**"
       - "codex-rs/app-server-protocol/**"
       - "codex-rs/login/**"
+      - "codex-rs/core/src/codex_thread.rs"
       - "codex-rs/core/src/session/**"
       - "codex-rs/core/src/tasks/**"
       - "codex-rs/core/src/usage_limit_wait*.rs"
       - "codex-rs/core/src/responses_retry.rs"
       - "codex-rs/core/tests/usage_limit_resume.rs"
+      - "codex-rs/core/tests/suite/abort_tasks.rs"
+      - "codex-rs/core/tests/suite/turn_input_submission.rs"
 
 permissions:
   contents: read
@@ -71,3 +74,13 @@ jobs:
       - name: Check original-turn retries and waiting subagents
         if: ${{ !cancelled() }}
         run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-core --test usage_limit_resume
+      - name: Check interruption, root turn suspension and recovery without user input
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-core --test all -- \
+            suite::abort_tasks:: \
+            suite::turn_input_submission::recover_turn_if_idle_preserves_id_and_resumes_plan_mode \
+            suite::turn_input_submission::recovery_preserves_durable_turn_attribution \
+            | tee "$RUNNER_TEMP/recovery-tests.log"
+          grep -E 'root_turn_suspension_preserves_unfinished_turn_history.*recovers_root_after_stopping_child .*ok' "$RUNNER_TEMP/recovery-tests.log"
+          grep -F 'recover_turn_if_idle_preserves_id_and_resumes_plan_mode ... ok' "$RUNNER_TEMP/recovery-tests.log"
