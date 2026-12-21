@@ -219,7 +219,9 @@ impl AccountRequestProcessor {
             let processor = self.clone();
             return tokio::spawn(async move {
                 let _pause = pause;
-                let _gate = processor.auth_manager.workspace_switch_permit().await;
+                let mut gate = processor.auth_manager.workspace_switch_permit().await;
+                let changes = processor.auth_manager.auth_change_state_receiver();
+                let before = changes.borrow().owner_generation;
                 if processor
                     .auth_manager
                     .auth_cached()
@@ -230,7 +232,26 @@ impl AccountRequestProcessor {
                         "Authentication changed during workspace switching",
                     ));
                 }
-                processor.exchange_workspace(params, /*live*/ true).await
+                let session_id = params.session_id.clone();
+                let target_id = params.account_id.clone();
+                let result = processor.exchange_workspace(params, /*live*/ true).await;
+                let after = changes.borrow().owner_generation;
+                // An exchange changes owner once. A conditional rollback changes it
+                // twice. A rejected exchange that never changed owner needs no replay.
+                let (expected, transitions) = if result.is_ok() {
+                    (Some(target_id), 1)
+                } else {
+                    (source_id, 2)
+                };
+                if before.checked_add(transitions) == Some(after)
+                    && processor.auth_manager.auth_cached().is_some_and(|auth| {
+                        auth.managed_account_session_id().as_ref() == Some(&session_id)
+                            && auth.get_account_id() == expected
+                    })
+                {
+                    *gate = Some((before, after));
+                }
+                result
             })
             .await
             .map_err(|_| internal_error("Workspace switch worker stopped"))?;

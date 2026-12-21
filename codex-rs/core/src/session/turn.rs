@@ -2039,6 +2039,7 @@ async fn run_sampling_request(
                     }
                     err
                 }
+                CodexErrorDetails::Fatal(_) if err.network_permit_revoked() => err,
                 CodexErrorDetails::SessionBudgetExceeded
                 | CodexErrorDetails::InferenceHookDenied { .. }
                 | CodexErrorDetails::Fatal(_) => {

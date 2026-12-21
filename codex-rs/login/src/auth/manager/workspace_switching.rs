@@ -109,13 +109,25 @@ impl CodexAuth {
 
 impl AuthManager {
     /// Hold only while resolving credentials and routing, never for a model stream.
-    pub async fn workspace_request_permit(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    pub async fn workspace_request_permit(&self) -> tokio::sync::OwnedRwLockReadGuard<Option<(u64, u64)>> {
         self.workspace_gate.clone().read_owned().await
     }
 
     /// Serializes live request setup with the exchange, validation and rollback transaction.
-    pub async fn workspace_switch_permit(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    pub async fn workspace_switch_permit(&self) -> tokio::sync::OwnedRwLockWriteGuard<Option<(u64, u64)>> {
         self.workspace_gate.clone().write_owned().await
+    }
+
+    /// Wait for an in-progress exchange to finish. A login, logout, unrelated policy
+    /// change or stale request from a different manager cannot match this transition.
+    pub async fn replaced_by_workspace_switch(self: &Arc<Self>, previous: &AuthOwner) -> bool {
+        let gate = self.workspace_gate.read().await;
+        let Some((from, to)) = *gate else {
+            return false;
+        };
+        from != to
+            && previous == &AuthOwner::new(Arc::clone(self), from)
+            && self.auth_change_state_tx.borrow().owner_generation == to
     }
 
     /// Only successful managed workspace switches advance this counter. Token refresh,

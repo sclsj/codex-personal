@@ -192,6 +192,11 @@ jobs:
           tmux -V
           node --version
 
+      - name: Exercise workspace switches against the newly packaged app server
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 5
+        run: node ../.github/scripts/personal-switch-smoke.mjs "$RUNNER_TEMP/package/bin/codex"
+
       - name: Verify version reporting and Astra discovery against a loopback server
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 5

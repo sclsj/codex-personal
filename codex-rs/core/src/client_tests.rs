@@ -1236,6 +1236,33 @@ fn test_session_telemetry() -> SessionTelemetry {
 }
 
 #[tokio::test]
+async fn workspace_routing_state_never_retries_unrelated_network_denials() {
+    use codex_http_client::NetworkPolicyDenied;
+
+    let manager =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let client = test_model_client(SessionSource::Cli);
+    let mut session = client.new_session();
+    session.bind_request_owner(&Some(manager.auth_owner()), 0);
+    for denial in [
+        NetworkPolicyDenied::Unavailable,
+        NetworkPolicyDenied::Destination,
+        NetworkPolicyDenied::UnsupportedTransport,
+        NetworkPolicyDenied::Revoked,
+    ] {
+        let error = codex_api::map_api_error(ApiError::Transport(TransportError::Policy(denial)));
+        assert_eq!(
+            error.network_permit_revoked(),
+            denial == NetworkPolicyDenied::Revoked
+        );
+        assert!(error.retry_delay(1).is_none());
+        assert!(!session.retry_after_workspace_switch(&error, &manager).await);
+    }
+    let message = NetworkPolicyDenied::Revoked.to_string();
+    assert!(!codex_protocol::error::CodexErr::Fatal(message).network_permit_revoked());
+}
+
+#[tokio::test]
 async fn workspace_routing_state_survives_retries_but_detaches_on_owner_change() {
     let manager =
         AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());

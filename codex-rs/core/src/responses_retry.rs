@@ -67,6 +67,12 @@ pub(crate) async fn handle_response_stream_error(
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
     let turn_context = &step_context.turn;
+    if client_session
+        .retry_after_workspace_switch(&err, &sess.services.auth_manager)
+        .await
+    {
+        return Ok(());
+    }
     if crate::usage_limit_wait::should_wait(&err, turn_context) {
         return crate::usage_limit_wait::wait(
             &mut retry_state.usage_limit_reset_at,

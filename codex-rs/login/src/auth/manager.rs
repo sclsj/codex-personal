@@ -2240,7 +2240,9 @@ pub struct AuthManager {
     auth_change_state_tx: watch::Sender<AuthChangeState>,
     workspace_routing_resolver: OnceLock<Weak<dyn WorkspaceRoutingResolver>>,
     // Request setup must never observe a provisional workspace during validation or rollback.
-    workspace_gate: Arc<tokio::sync::RwLock<()>>,
+    // A recorded pair links only the old and final owner generations of the last
+    // validated switch or restoration. Do not retain AuthOwner here (an Arc cycle).
+    workspace_gate: Arc<tokio::sync::RwLock<Option<(u64, u64)>>>,
     workspace_commits: watch::Sender<u64>,
     enable_codex_api_key_env: bool,
     auth_credentials_store_mode: AuthCredentialsStoreMode,

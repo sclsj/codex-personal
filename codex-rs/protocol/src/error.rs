@@ -19,6 +19,7 @@ use chrono::Utc;
 use codex_async_utils::CancelErr;
 use codex_async_utils::backoff;
 use codex_http_client::HttpError;
+use codex_http_client::NetworkPolicyDenied;
 use codex_http_client::RetryAfter;
 use codex_utils_string::truncate_middle_chars;
 use codex_utils_string::truncate_middle_with_token_budget;
@@ -79,6 +80,7 @@ pub struct CodexErr {
     details: CodexErrorDetails,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
+    network_policy_denial: Option<NetworkPolicyDenied>,
 }
 
 enum RetryPolicy {
@@ -304,6 +306,7 @@ impl From<CodexErrorDetails> for CodexErr {
             details,
             retry_after: None,
             agent_context: None,
+            network_policy_denial: None,
         }
     }
 }
@@ -369,6 +372,7 @@ macro_rules! codex_err_unit_constructors {
                 details: CodexErrorDetails::$variant,
                 retry_after: None,
                 agent_context: None,
+                network_policy_denial: None,
             };
         )*
     };
@@ -441,6 +445,18 @@ impl CodexErr {
     /// Creates an error with no server-provided retry delay.
     pub fn new(details: CodexErrorDetails) -> Self {
         details.into()
+    }
+
+    /// Preserve the typed denial for callers that can verify a change of workspace.
+    /// A network policy failure is still fatal under the ordinary retry policy.
+    pub fn network_policy_denial(denial: NetworkPolicyDenied) -> Self {
+        let mut error = Self::Fatal(denial.to_string());
+        error.network_policy_denial = Some(denial);
+        error
+    }
+
+    pub fn network_permit_revoked(&self) -> bool {
+        self.network_policy_denial == Some(NetworkPolicyDenied::Revoked)
     }
 
     /// Returns the semantic failure and its diagnostic payload.

@@ -358,6 +358,13 @@ async fn run_compact_task_inner_impl(
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
             }
+            Err(e)
+                if client_session
+                    .retry_after_workspace_switch(&e, &sess.services.auth_manager)
+                    .await =>
+            {
+                continue;
+            }
             Err(e) if crate::usage_limit_wait::should_wait(&e, &turn_context) => {
                 crate::usage_limit_wait::wait(
                     &mut usage_limit_reset_at,

@@ -317,7 +317,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                 request_id: None,
             }),
             TransportError::Timeout => CodexErr::RequestTimeout,
-            TransportError::Policy(denied) => CodexErr::Fatal(denied.to_string()),
+            TransportError::Policy(denied) => CodexErr::network_policy_denial(denied),
             TransportError::Connection(source) => {
                 CodexErr::ConnectionFailed(ConnectionFailedError { source })
             }

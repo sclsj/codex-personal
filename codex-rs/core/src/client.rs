@@ -1701,6 +1701,26 @@ impl ModelClientSession {
             .map(|_| self.request_workspace_epoch)
     }
 
+    /// Only retry an inference request whose network permit was revoked by our
+    /// managed switch. The next attempt must resolve routing and permissions afresh.
+    pub(crate) async fn retry_after_workspace_switch(
+        &mut self,
+        error: &CodexErr,
+        manager: &Arc<AuthManager>,
+    ) -> bool {
+        if !error.network_permit_revoked() {
+            return false;
+        }
+        let Some(owner) = self.websocket_session.auth_owner.as_ref() else {
+            return false;
+        };
+        if !manager.replaced_by_workspace_switch(owner).await {
+            return false;
+        }
+        self.bind_request_owner(&None, manager.workspace_epoch());
+        true
+    }
+
     fn bind_request_owner(&mut self, owner: &Option<AuthOwner>, epoch: u64) {
         self.request_workspace_epoch = epoch;
         if self.websocket_session.auth_owner != *owner {
