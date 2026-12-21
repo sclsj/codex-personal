@@ -330,6 +330,8 @@ pub struct ModelClient {
 pub struct ModelClientSession {
     client: ModelClient,
     websocket_session: WebsocketSession,
+    /// Epoch of the credentials used to prepare the most recent inference attempt.
+    request_workspace_epoch: u64,
     /// Turn state for sticky routing.
     ///
     /// This is an `OnceLock` that stores the turn state value received from the server
@@ -347,6 +349,19 @@ pub struct ModelClientSession {
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
 pub(crate) struct ResponsesHttpExecutor<'a> {
     client: &'a ModelClient,
+}
+
+/// Background compaction has a private, pinned copy of the turn state. Foreground
+/// retries must rebind the live session to the owner selected for each attempt.
+pub(crate) enum HttpTurnState<'a> {
+    Background(&'a Arc<OnceLock<String>>),
+    Foreground(&'a mut ModelClientSession),
+}
+
+impl<'a> From<&'a Arc<OnceLock<String>>> for HttpTurnState<'a> {
+    fn from(state: &'a Arc<OnceLock<String>>) -> Self {
+        Self::Background(state)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +771,7 @@ impl ModelClient {
         ModelClientSession {
             client: self.clone(),
             websocket_session,
+            request_workspace_epoch: self.auth_manager().map_or(0, |auth| auth.workspace_epoch()),
             turn_state: Arc::new(OnceLock::new()),
         }
     }
@@ -853,6 +869,10 @@ impl ModelClient {
             info.requires_openai_auth = true;
         }
         let provider = auth_context.model_provider(info.clone());
+        let _permit = match provider.auth_manager() {
+            Some(auth) => Some(auth.workspace_request_permit().await),
+            None => None,
+        };
         if let Some(call_setup) = call_setup
             && call_setup.runtime_id.is_none()
             && provider.runtime_auth().is_none()
@@ -1350,18 +1370,27 @@ impl ModelClient {
     async fn current_client_setup(&self, routing: ClientRouting) -> Result<CurrentClientSetup> {
         self.provider_client_setup(routing, &self.state.provider)
             .await
+            .map(|(setup, _)| setup)
     }
 
     async fn provider_client_setup(
         &self,
         routing: ClientRouting,
         provider: &SharedModelProvider,
-    ) -> Result<CurrentClientSetup> {
+    ) -> Result<(CurrentClientSetup, u64)> {
+        // Only serialize credential selection and routing with workspace validation.
+        // An already dispatched request can finish under its original credentials.
+        let auth = provider.auth_manager();
+        let _permit = match &auth {
+            Some(auth) => Some(auth.workspace_request_permit().await),
+            None => None,
+        };
+        let epoch = auth.as_ref().map_or(0, |auth| auth.workspace_epoch());
         let routing = match routing {
             ClientRouting::Workspace => Some(&self.state.workspace_routing),
             ClientRouting::ConfiguredProvider => None,
         };
-        codex_model_provider::resolve_request(
+        let setup = codex_model_provider::resolve_request(
             provider.as_ref(),
             Some(ProviderAuthScope {
                 agent_identity_policy: self.agent_identity_policy,
@@ -1371,7 +1400,8 @@ impl ModelClient {
             routing,
             self.http_client_factory.clone(),
         )
-        .await
+        .await?;
+        Ok((setup, epoch))
     }
 
     fn responses_headers(&self, auth: Option<&CodexAuth>, model: &str) -> ApiHeaderMap {
@@ -1662,6 +1692,26 @@ impl<'a> ResponsesHttpExecutor<'a> {
 }
 
 impl ModelClientSession {
+    /// Only compare epochs from the same managed credential source. Independent
+    /// providers must not retry just because the desktop changed workspaces.
+    pub(crate) fn request_workspace_epoch(&self, manager: &Arc<AuthManager>) -> Option<u64> {
+        self.client
+            .auth_manager()
+            .filter(|provider| Arc::ptr_eq(provider, manager))
+            .map(|_| self.request_workspace_epoch)
+    }
+
+    fn bind_request_owner(&mut self, owner: &Option<AuthOwner>, epoch: u64) {
+        self.request_workspace_epoch = epoch;
+        if self.websocket_session.auth_owner != *owner {
+            // A previous stream may still be writing its routing token. Detach
+            // the entire cell so even a late response cannot affect this owner.
+            self.turn_state = Arc::new(OnceLock::new());
+            self.websocket_session.reset(Some("other"));
+            self.websocket_session.auth_owner.clone_from(owner);
+        }
+    }
+
     pub(crate) fn turn_state_with_auth_owner(&self) -> (Option<String>, Option<AuthOwner>) {
         let owner = self.websocket_session.auth_owner.clone();
         let turn_state = owner
@@ -1763,10 +1813,11 @@ impl ModelClientSession {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let (client_setup, epoch) = self
                 .client
-                .current_client_setup(ClientRouting::Workspace)
+                .provider_client_setup(ClientRouting::Workspace, &provider)
                 .await?;
+            self.bind_request_owner(&client_setup.auth_owner, epoch);
             let auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -1966,9 +2017,9 @@ impl ResponsesHttpExecutor<'_> {
             turn.has_metadata_header = responses_metadata.has_turn_metadata()
         )
     )]
-    pub(crate) async fn stream_responses_http(
+    pub(crate) async fn stream_responses_http<'a>(
         &self,
-        turn_state: &Arc<OnceLock<String>>,
+        turn_state: impl Into<HttpTurnState<'a>>,
         expected_auth_owner: Option<AuthOwner>,
         event_sender: Option<&Sender<ProtocolEvent>>,
         prompt: &Prompt,
@@ -1980,6 +2031,7 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<ResponseStream> {
+        let mut routing = turn_state.into();
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -1987,15 +2039,22 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let (client_setup, epoch) = self
                 .client
-                .current_client_setup(ClientRouting::Workspace)
+                .provider_client_setup(ClientRouting::Workspace, &self.client.state.provider)
                 .await?;
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
                 return Err(CodexErr::TurnAborted);
             }
+            let turn_state = match &mut routing {
+                HttpTurnState::Background(state) => *state,
+                HttpTurnState::Foreground(session) => {
+                    session.bind_request_owner(&client_setup.auth_owner, epoch);
+                    &session.turn_state
+                }
+            };
             let include_internal = self
                 .client
                 .state
@@ -2207,10 +2266,11 @@ impl ModelClientSession {
         loop {
             crate::model_request::check_budget(&self.client.request_contributors, &thread_id, kind)
                 .await?;
-            let client_setup = self
+            let (client_setup, epoch) = self
                 .client
-                .current_client_setup(ClientRouting::Workspace)
+                .provider_client_setup(ClientRouting::Workspace, &provider)
                 .await?;
+            self.bind_request_owner(&client_setup.auth_owner, epoch);
             let include_internal = self
                 .client
                 .state
@@ -2309,15 +2369,15 @@ impl ModelClientSession {
                     kind,
                 )
                 .await?;
-                // An account switch during the check requires fresh request setup and a new socket.
-                if self
-                    .websocket_session
-                    .auth_owner
-                    .as_ref()
-                    .is_some_and(|owner| !owner.is_current())
-                {
-                    continue;
-                }
+            }
+            // A switch may finish during the handshake even without budget contributors.
+            if self
+                .websocket_session
+                .auth_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.is_current())
+            {
+                continue;
             }
 
             let mut client_metadata = self.client.build_ws_client_metadata(
@@ -2640,11 +2700,12 @@ impl ModelClientSession {
                     }
                 }
 
-                ResponsesHttpExecutor::new(&self.client)
+                let client = self.client.clone();
+                ResponsesHttpExecutor::new(&client)
                     .stream_responses_http(
-                        &self.turn_state,
+                        HttpTurnState::Foreground(self),
                         /*expected_auth_owner*/ None,
-                        self.client.event_sender.as_ref(),
+                        client.event_sender.as_ref(),
                         prompt,
                         model_info,
                         session_telemetry,
@@ -2673,7 +2734,10 @@ impl ModelClientSession {
         let activated = self
             .client
             .force_http_fallback(session_telemetry, model_info);
-        self.websocket_session = WebsocketSession::default();
+        self.websocket_session = WebsocketSession {
+            auth_owner: self.websocket_session.auth_owner.take(),
+            ..Default::default()
+        };
         activated
     }
 }

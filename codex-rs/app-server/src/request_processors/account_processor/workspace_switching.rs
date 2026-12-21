@@ -9,6 +9,17 @@ use codex_app_server_protocol::AccountSessionsResponse;
 use codex_app_server_protocol::AccountSessionsSwitchParams;
 use codex_app_server_protocol::AccountSessionsSwitchResponse;
 use codex_core::McpRefreshReason;
+use codex_protocol::account::PlanType as WorkspacePlan;
+
+fn plus_business_pair(source: Option<WorkspacePlan>, target: Option<WorkspacePlan>) -> bool {
+    let business = |plan: WorkspacePlan| plan == WorkspacePlan::Business || plan.is_team_like();
+    match (source, target) {
+        (Some(WorkspacePlan::Plus), Some(other)) | (Some(other), Some(WorkspacePlan::Plus)) => {
+            business(other)
+        }
+        _ => false,
+    }
+}
 
 impl AccountRequestProcessor {
     pub(crate) async fn list_account_sessions(
@@ -159,6 +170,17 @@ impl AccountRequestProcessor {
         self.auth_manager
             .validate_workspace_switch(&params.session_id, &params.account_id)
             .map_err(|error| invalid_request(error.to_string()))?;
+        let preserve = self.config.features.enabled(Feature::SeamlessWorkspaceSwitch);
+        let source_id = auth.get_account_id();
+        let source = memberships
+            .accounts
+            .iter()
+            .find(|entry| Some(&entry.id) == source_id.as_ref());
+        let eligible = source.is_some_and(|source| {
+            !source.is_deactivated
+                && !source.is_fedramp_compliant_workspace
+                && plus_business_pair(source.plan_type, target.plan_type)
+        });
         if target.can_access_with_session == Some(false) {
             if !params.allow_browser_login {
                 return Err(invalid_request(
@@ -181,12 +203,45 @@ impl AccountRequestProcessor {
             );
             opts.forced_chatgpt_workspace_id = Some(vec![params.account_id]);
             let pause = admission.pause().await?;
+            if preserve && !self.thread_manager.list_thread_ids().await.is_empty() {
+                return Err(invalid_request(
+                    "This workspace requires browser sign-in. Close loaded threads before switching. No work was stopped.",
+                ));
+            }
             threads.unload_for_workspace_switch().await?;
             let (login_id, auth_url) = self.start_browser_login(opts, Some(pause)).await?;
             return Ok(AccountSessionsSwitchResponse::BrowserLogin { login_id, auth_url });
         }
-        let _pause = admission.pause().await?;
+        let pause = admission.pause().await?;
+        if preserve && eligible {
+            // A disconnected GUI must not drop a half-completed exchange. The task owns
+            // both guards through validation and any conditional rollback.
+            let processor = self.clone();
+            return tokio::spawn(async move {
+                let _pause = pause;
+                let _gate = processor.auth_manager.workspace_switch_permit().await;
+                if processor.auth_manager.auth_cached().and_then(|auth| auth.get_account_id()) != source_id {
+                    return Err(invalid_request("Authentication changed during workspace switching"));
+                }
+                processor.exchange_workspace(params, /*live*/ true).await
+            })
+            .await
+            .map_err(|_| internal_error("Workspace switch worker stopped"))?;
+        }
+        if preserve && !self.thread_manager.list_thread_ids().await.is_empty() {
+            return Err(invalid_request(
+                "Live switching requires Plus and Business on the same login. No work was stopped.",
+            ));
+        }
         threads.unload_for_workspace_switch().await?;
+        self.exchange_workspace(params, /*live*/ false).await
+    }
+
+    async fn exchange_workspace(
+        &self,
+        params: AccountSessionsSwitchParams,
+        live: bool,
+    ) -> Result<AccountSessionsSwitchResponse, JSONRPCErrorError> {
         let switched = self
             .auth_manager
             .switch_workspace(&params.session_id, &params.account_id)
@@ -197,9 +252,32 @@ impl AccountRequestProcessor {
         self.reload_workspace_config().await;
         // Routing includes fatal authorization and policy checks. Restore the
         // previous login on any failure, unless another auth operation replaced it.
-        if let Err(error) = self.read_account(/*request*/ None).await {
+        let validation = async {
+            self.read_account(/*request*/ None)
+                .await
+                .map_err(|error| error.to_string())?;
+            if live {
+                self.validate_live_workspace().await?;
+            }
+            self.account_session_switch_response(&params)
+                .await
+                .map_err(|error| error.message)
+        }
+        .await;
+        if let Err(error) = validation {
             let rollback = self.auth_manager.rollback_workspace_switch(switched).await;
             self.reload_workspace_config().await;
+            if live {
+                self.thread_manager
+                    .invalidate_mcp_runtimes_for(McpRefreshReason::AccountWorkspaceSwitched)
+                    .await;
+                self.model_catalog.invalidate().await;
+                crate::mcp_refresh::reload_mcp_config_best_effort(
+                    &self.thread_manager,
+                    &self.config_manager,
+                )
+                .await;
+            }
             rollback.map_err(|rollback| internal_error(format!("Workspace validation failed: {error}; could not restore the previous workspace: {rollback}")))?;
             return Err(internal_error(format!(
                 "Workspace validation failed: {error}"
@@ -223,7 +301,36 @@ impl AccountRequestProcessor {
                 AccountNotification::Updated(self.current_account_updated_notification()),
             )
             .await;
-        self.account_session_switch_response(&params).await
+        let response = self.account_session_switch_response(&params).await?;
+        if live {
+            self.auth_manager.commit_workspace_switch();
+        }
+        Ok(response)
+    }
+
+    /// Retained turns cannot safely adopt a different set of managed restrictions.
+    /// Rebuild with the original session layers before letting any model request proceed.
+    async fn validate_live_workspace(&self) -> Result<(), String> {
+        for id in self.thread_manager.list_thread_ids().await {
+            let Ok(thread) = self.thread_manager.get_thread(id).await else {
+                continue;
+            };
+            let current = thread.config().await;
+            let next = self
+                .config_manager
+                .load_retained_session_config(&current.config_layer_stack, &current.cwd)
+                .await
+                .map_err(|_| "Could not validate the loaded thread configuration".to_owned())?;
+            if current.config_layer_stack.requirements() != next.config_layer_stack.requirements()
+                || current.model_provider_id != next.model_provider_id
+                || current.chatgpt_base_url != next.chatgpt_base_url
+            {
+                return Err("The selected workspace requires different thread settings".to_owned());
+            }
+        }
+        crate::mcp_refresh::reload_mcp_config(&self.thread_manager, &self.config_manager)
+            .await
+            .map_err(|_| "Could not refresh workspace tools".to_owned())
     }
 
     async fn reload_workspace_config(&self) {

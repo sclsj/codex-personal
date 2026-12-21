@@ -70,6 +70,7 @@ pub(crate) async fn handle_response_stream_error(
     if crate::usage_limit_wait::should_wait(&err, turn_context) {
         return crate::usage_limit_wait::wait(
             &mut retry_state.usage_limit_reset_at,
+            client_session.request_workspace_epoch(&sess.services.auth_manager),
             err,
             sess,
             turn_context,

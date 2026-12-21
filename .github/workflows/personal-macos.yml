@@ -63,7 +63,7 @@ jobs:
         run: |
           unset NO_COLOR TERM_PROGRAM
           cargo test --config "$RUNNER_TEMP/v8.toml" --locked --no-fail-fast -p codex-core --lib -- \
-            drain_tests output_collection_stays_bounded indefinite_poll_allows_remote_final_drain_without_pipe_closure \
+            workspace_routing_state drain_tests output_collection_stays_bounded indefinite_poll_allows_remote_final_drain_without_pipe_closure \
             finite_poll_retains_its_own_remote_output_deadline usage_limit_wait config_schema_matches_fixture openai_client_version \
             code_mode_output_token_limit code_mode_config_updates_exec_description create_wait_tool_matches_expected_spec \
             wake_summaries_distinguish multi_agent_v2_wait_agent wait_agent write_stdin unified_exec

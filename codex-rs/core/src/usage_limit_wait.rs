@@ -148,6 +148,7 @@ fn recovery_snapshot<'a>(
 }
 
 async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -> bool {
+    let _permit = sess.services.auth_manager.workspace_request_permit().await;
     let Some((auth, factory)) = sess
         .services
         .auth_manager
@@ -204,6 +205,7 @@ async fn capacity_returned(sess: &Session, turn: &TurnContext, limit_id: &str) -
 
 pub(crate) async fn wait(
     previous_reset: &mut Option<DateTime<Utc>>,
+    request_epoch: Option<u64>,
     err: CodexErr,
     sess: &Session,
     turn: &TurnContext,
@@ -263,6 +265,10 @@ pub(crate) async fn wait(
     tokio::select! {
         _ = tokio::time::sleep_until(deadline) => {},
         _ = wait.retry.notified() => {},
+        // Compare against the request, not the start of this wait. A late 429 from the
+        // previous workspace can arrive after the switch already committed.
+        _ = sess.services.auth_manager.wait_for_workspace_switch(request_epoch.unwrap_or_default()),
+            if request_epoch.is_some() => {},
         _ = poll => {},
     }
     drop(guard);

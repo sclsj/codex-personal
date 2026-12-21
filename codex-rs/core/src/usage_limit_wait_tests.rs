@@ -145,11 +145,59 @@ async fn repeated_expired_deadlines_wait_and_dropping_the_future_cancels_retry()
         rate_limit_reached_type: None,
     });
     tokio::time::pause();
-    let mut waiting = Box::pin(wait(&mut previous_reset, error, &session, &turn));
+    let mut waiting = Box::pin(wait(
+        &mut previous_reset,
+        Some(session.services.auth_manager.workspace_epoch()),
+        error,
+        &session,
+        &turn,
+    ));
     assert!(futures::poll!(&mut waiting).is_pending());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(futures::poll!(&mut waiting).is_pending());
     assert!(retry_now(&session, &turn.sub_id));
     drop(waiting);
+    assert!(!retry_now(&session, &turn.sub_id));
+}
+
+#[tokio::test]
+async fn late_quota_error_retries_once_only_after_a_committed_switch() {
+    let (session, turn) = make_session_and_context().await;
+    let manager = &session.services.auth_manager;
+    let epoch = manager.workspace_epoch();
+    let reset_at = Utc::now() + chrono::Duration::hours(5);
+    let error = || {
+        CodexErr::UsageLimitReached(codex_protocol::error::UsageLimitReachedError {
+            plan_type: None,
+            resets_at: Some(reset_at),
+            limit_window_minutes: Some(300),
+            rate_limits: None,
+            promo_message: None,
+            rate_limit_reached_type: None,
+        })
+    };
+    let mut previous_reset = None;
+    manager.commit_workspace_switch();
+    wait(&mut previous_reset, Some(epoch), error(), &session, &turn)
+        .await
+        .unwrap();
+    let current = manager.workspace_epoch();
+    let mut waiting = Box::pin(wait(
+        &mut previous_reset,
+        Some(current),
+        error(),
+        &session,
+        &turn,
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    // A failed exchange releases request admission without publishing a switch.
+    let gate = manager.workspace_switch_permit().await;
+    let mut request = Box::pin(manager.workspace_request_permit());
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(gate);
+    drop(request.await);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    manager.commit_workspace_switch();
+    waiting.await.unwrap();
     assert!(!retry_now(&session, &turn.sub_id));
 }

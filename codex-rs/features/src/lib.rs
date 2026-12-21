@@ -239,6 +239,8 @@ pub enum Feature {
     UnboundedConnectionRetries,
     /// Keep a limited turn alive until capacity returns or the user retries it.
     AutoResumeUsageLimits,
+    /// Keep live turns when switching between Plus and Business under one managed login.
+    SeamlessWorkspaceSwitch,
     /// Start the managed network proxy for sandboxed sessions.
     NetworkProxy,
     /// Mask credentials and inject them through an already enabled network proxy.
@@ -1611,6 +1613,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "unbounded_connection_retries",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::SeamlessWorkspaceSwitch,
+        key: "seamless_workspace_switch",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::AutoResumeUsageLimits,

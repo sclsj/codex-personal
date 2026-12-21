@@ -1316,6 +1316,9 @@
             "runtime_metrics": {
               "type": "boolean"
             },
+            "seamless_workspace_switch": {
+              "type": "boolean"
+            },
             "search_tool": {
               "type": "boolean"
             },
@@ -8407,6 +8410,9 @@
           "$ref": "#/definitions/FeatureToml_for_RuntimeAgentInstancesConfigToml"
         },
         "runtime_metrics": {
+          "type": "boolean"
+        },
+        "seamless_workspace_switch": {
           "type": "boolean"
         },
         "search_tool": {

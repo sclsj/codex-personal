@@ -70,6 +70,8 @@ jobs:
             suite::v2::turn_start::turn_start_with_empty_input_runs_model_request \
             | tee "$RUNNER_TEMP/workspace-tests.log"
           grep -E 'workspace_switch_validates_and_preserves_managed_login.*success_and_refresh .*ok' "$RUNNER_TEMP/workspace-tests.log"
+          grep -E 'seamless_workspace_switch_keeps_live_turn.*wakes_quota_wait_without_input .*ok' "$RUNNER_TEMP/workspace-tests.log"
+          grep -E 'seamless_workspace_switch_keeps_live_turn.*preserves_running_command .*ok' "$RUNNER_TEMP/workspace-tests.log"
           grep -F 'turn_start_with_empty_input_runs_model_request ... ok' "$RUNNER_TEMP/workspace-tests.log"
       - name: Check original-turn retries and waiting subagents
         if: ${{ !cancelled() }}

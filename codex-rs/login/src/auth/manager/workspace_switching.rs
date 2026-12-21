@@ -108,6 +108,31 @@ impl CodexAuth {
 }
 
 impl AuthManager {
+    /// Hold only while resolving credentials and routing, never for a model stream.
+    pub async fn workspace_request_permit(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.workspace_gate.clone().read_owned().await
+    }
+
+    /// Serializes live request setup with the exchange, validation and rollback transaction.
+    pub async fn workspace_switch_permit(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.workspace_gate.clone().write_owned().await
+    }
+
+    /// Only successful managed workspace switches advance this counter. Token refresh,
+    /// login, logout and a provisional exchange followed by rollback must not wake tasks.
+    pub fn workspace_epoch(&self) -> u64 {
+        *self.workspace_commits.borrow()
+    }
+
+    pub fn commit_workspace_switch(&self) {
+        self.workspace_commits.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub async fn wait_for_workspace_switch(&self, request_epoch: u64) {
+        let mut commits = self.workspace_commits.subscribe();
+        let _ = commits.wait_for(|epoch| *epoch != request_epoch).await;
+    }
+
     /// Checks local eligibility without changing credentials or an in-progress login.
     pub fn validate_workspace_switch(
         &self,

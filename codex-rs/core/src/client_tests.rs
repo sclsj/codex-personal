@@ -1235,6 +1235,44 @@ fn test_session_telemetry() -> SessionTelemetry {
     )
 }
 
+#[tokio::test]
+async fn workspace_routing_state_survives_retries_but_detaches_on_owner_change() {
+    let manager =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let unrelated =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(
+        ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+        Some(Arc::clone(&manager)),
+    );
+    let mut session = client.new_session();
+    let first = Some(manager.auth_owner());
+    let second = Some(unrelated.auth_owner());
+    session.bind_request_owner(&first, 7);
+    let old_state = Arc::clone(&session.turn_state);
+    old_state.set("first-turn-state".to_string()).unwrap();
+    session.websocket_session.runtime_id = Some("first-runtime".to_string());
+    session.bind_request_owner(&first, 7);
+    assert_eq!(session.request_workspace_epoch(&manager), Some(7));
+    assert_eq!(session.request_workspace_epoch(&unrelated), None);
+    assert!(Arc::ptr_eq(&old_state, &session.turn_state));
+    assert_eq!(
+        session.websocket_session.runtime_id.as_deref(),
+        Some("first-runtime")
+    );
+
+    session.bind_request_owner(&second, 8);
+    assert_eq!(session.request_workspace_epoch(&manager), Some(8));
+    assert!(!Arc::ptr_eq(&old_state, &session.turn_state));
+    assert_eq!(session.turn_state_with_auth_owner(), (None, second));
+    assert!(session.websocket_session.runtime_id.is_none());
+    let late_response = Arc::clone(&session.turn_state);
+    session.bind_request_owner(&first, 9);
+    late_response.set("second-turn-state".to_string()).unwrap();
+    assert_eq!(session.turn_state_with_auth_owner(), (None, first));
+}
+
 #[test]
 fn websocket_continuation_reset_reason_survives_failed_reconnect_and_turn_boundary() {
     for (reason, later_reason) in [

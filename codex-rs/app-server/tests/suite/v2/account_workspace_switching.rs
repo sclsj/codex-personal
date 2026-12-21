@@ -19,19 +19,15 @@ enum SwitchScenario {
     GovernmentWorkspace,
 }
 
-#[test_case(SwitchScenario::Success; "success_and_refresh")]
-#[test_case(SwitchScenario::MissingWorkspace; "missing_workspace")]
-#[test_case(SwitchScenario::DuplicateWorkspace; "duplicate_workspace")]
-#[test_case(SwitchScenario::InvalidRouting; "invalid_routing")]
-#[test_case(SwitchScenario::Unauthorized; "unauthorized")]
-#[test_case(SwitchScenario::PendingLogin; "pending_login")]
-#[test_case(SwitchScenario::RequiresSignIn; "requires_sign_in")]
-#[test_case(SwitchScenario::BrowserSignIn; "sso_sign_in_and_cancel")]
-#[test_case(SwitchScenario::GovernmentWorkspace; "government_workspace")]
-#[tokio::test]
-async fn workspace_switch_validates_and_preserves_managed_login(
-    scenario: SwitchScenario,
-) -> Result<()> {
+struct SwitchFixture {
+    app: TestAppServer,
+    backend: MockServer,
+    home: TempDir,
+    original: AuthDotJson,
+    access_token: String,
+}
+
+async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<SwitchFixture> {
     let home = TempDir::new()?;
     let backend = MockServer::start().await;
     Mock::given(path("/backend-api/wham/settings/user"))
@@ -53,6 +49,13 @@ async fn workspace_switch_validates_and_preserves_managed_login(
             ..Default::default()
         },
     )?;
+    if seamless {
+        let mut config = read_config_toml(home.path())?;
+        let features = config["features"].as_table_mut().expect("feature table");
+        features.insert("seamless_workspace_switch".into(), true.into());
+        features.insert("auto_resume_usage_limits".into(), true.into());
+        std::fs::write(home.path().join("config.toml"), toml::to_string(&config)?)?;
+    }
     write_models_cache(home.path()).await?;
     write_chatgpt_auth(
         home.path(),
@@ -65,30 +68,6 @@ async fn workspace_switch_validates_and_preserves_managed_login(
         AuthCredentialsStoreMode::File,
     )?;
     let original = load_file_auth(home.path())?.expect("managed auth exists");
-    let inference = if scenario == SwitchScenario::Success {
-        let command = json!({
-            "cmd": "echo workspace-switch",
-            "sandbox_permissions": "require_escalated",
-            "justification": "test workspace switching during approval",
-        });
-        let pending = responses::sse(vec![
-            responses::ev_function_call("pending-command", "exec_command", &command.to_string()),
-            responses::ev_completed("old-workspace-turn"),
-        ]);
-        Some(
-            responses::mount_response_sequence(
-                &backend,
-                vec![
-                    responses::sse_response(pending)
-                        .insert_header("x-codex-turn-state", "old-workspace-state"),
-                    responses::sse_response(responses::sse_completed("new-workspace-turn")),
-                ],
-            )
-            .await,
-        )
-    } else {
-        None
-    };
     let access_token = encode_id_token(
         &ChatGptIdTokenClaims::new()
             .chatgpt_user_id("user-123")
@@ -116,11 +95,15 @@ async fn workspace_switch_validates_and_preserves_managed_login(
         .await;
     let refresh_url = format!("{}/oauth/token", backend.uri());
     let source = json!({
+        "structure": "personal",
+        "plan_type": "plus",
         "id": WORKSPACE_ID_INITIAL,
         "workspace_backend_origin": "https://chatgpt.com",
         "account_routing_override": "NO_CONSTRAINT",
     });
     let mut target = json!({
+        "structure": "workspace",
+        "plan_type": "business",
         "id": WORKSPACE_ID_SECOND_ALLOWED,
         "workspace_backend_origin": "https://chatgpt.com",
         "account_routing_override": "NO_CONSTRAINT",
@@ -183,7 +166,7 @@ async fn workspace_switch_validates_and_preserves_managed_login(
     mock_device_code_usercode(&backend, /*interval_seconds*/ 1).await;
     mock_device_code_token_failure(&backend, /*status*/ 404).await;
     let issuer = backend.uri();
-    let mut app = TestAppServer::builder()
+    let app = TestAppServer::builder()
         .with_codex_home(home.path())
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
@@ -195,6 +178,59 @@ async fn workspace_switch_validates_and_preserves_managed_login(
         ])
         .build_initialized()
         .await?;
+    Ok(SwitchFixture {
+        app,
+        backend,
+        home,
+        original,
+        access_token,
+    })
+}
+
+#[test_case(SwitchScenario::Success; "success_and_refresh")]
+#[test_case(SwitchScenario::MissingWorkspace; "missing_workspace")]
+#[test_case(SwitchScenario::DuplicateWorkspace; "duplicate_workspace")]
+#[test_case(SwitchScenario::InvalidRouting; "invalid_routing")]
+#[test_case(SwitchScenario::Unauthorized; "unauthorized")]
+#[test_case(SwitchScenario::PendingLogin; "pending_login")]
+#[test_case(SwitchScenario::RequiresSignIn; "requires_sign_in")]
+#[test_case(SwitchScenario::BrowserSignIn; "sso_sign_in_and_cancel")]
+#[test_case(SwitchScenario::GovernmentWorkspace; "government_workspace")]
+#[tokio::test]
+async fn workspace_switch_validates_and_preserves_managed_login(
+    scenario: SwitchScenario,
+) -> Result<()> {
+    let SwitchFixture {
+        mut app,
+        backend,
+        home,
+        original,
+        access_token,
+    } = switch_fixture(scenario, /*seamless*/ false).await?;
+    let inference = if scenario == SwitchScenario::Success {
+        let command = json!({
+            "cmd": "echo workspace-switch",
+            "sandbox_permissions": "require_escalated",
+            "justification": "test workspace switching during approval",
+        });
+        let pending = responses::sse(vec![
+            responses::ev_function_call("pending-command", "exec_command", &command.to_string()),
+            responses::ev_completed("old-workspace-turn"),
+        ]);
+        Some(
+            responses::mount_response_sequence(
+                &backend,
+                vec![
+                    responses::sse_response(pending)
+                        .insert_header("x-codex-turn-state", "old-workspace-state"),
+                    responses::sse_response(responses::sse_completed("new-workspace-turn")),
+                ],
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let id = app
         .send_request(
             "accountSession/list",
@@ -517,4 +553,204 @@ async fn account_session_list_is_empty_without_a_managed_chatgpt_login() -> Resu
         );
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LiveWork {
+    QuotaWait,
+    Command,
+}
+
+#[test_case(LiveWork::QuotaWait, SwitchScenario::Success; "wakes_quota_wait_without_input")]
+#[test_case(LiveWork::QuotaWait, SwitchScenario::MissingWorkspace; "rollback_retains_quota_wait")]
+#[test_case(LiveWork::Command, SwitchScenario::Success; "preserves_running_command")]
+#[test_case(LiveWork::Command, SwitchScenario::MissingWorkspace; "rollback_preserves_running_command")]
+#[tokio::test]
+async fn seamless_workspace_switch_keeps_live_turn(
+    work: LiveWork,
+    scenario: SwitchScenario,
+) -> Result<()> {
+    if cfg!(not(unix)) && work == LiveWork::Command {
+        return Ok(());
+    }
+    let SwitchFixture {
+        mut app,
+        backend,
+        home,
+        original,
+        access_token,
+    } = switch_fixture(scenario, /*seamless*/ true).await?;
+    let cwd = TempDir::new()?;
+    let first_response = match work {
+        LiveWork::QuotaWait => ResponseTemplate::new(429)
+            .insert_header("x-codex-active-limit", "codex")
+            .set_body_json(json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "resets_at": Utc::now().timestamp() + 604800,
+                    "plan_type": "plus"
+                }
+            })),
+        LiveWork::Command => {
+            // Only the original shell can report its PID after the switch. Bound the
+            // loop in case the test process exits before writing the release file.
+            let command = json!({
+                "cmd": "echo $$ > started; i=0; while [ ! -e release ]; do i=$((i+1)); [ $i -lt 600 ] || exit 1; sleep 0.1; done; echo survived-$$",
+                "shell": "/bin/sh",
+                "login": false,
+                "yield_time_ms": 60000,
+            });
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("before-switch"),
+                responses::ev_exec_command_call_with_args("live-command", &command),
+                responses::ev_completed("before-switch"),
+            ]))
+            .insert_header("x-codex-turn-state", "old-workspace-state")
+        }
+    };
+    let inference = responses::mount_response_sequence(
+        &backend,
+        vec![
+            first_response,
+            responses::sse_response(responses::sse_completed("after-switch")),
+        ],
+    )
+    .await;
+    let started = app
+        .start_thread(codex_app_server_protocol::ThreadStartParams {
+            model: Some("mock-model".into()),
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await?;
+    let thread_id = started.thread.id;
+    let id = app
+        .send_request(
+            "turn/start",
+            Some(json!({
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": "Finish this exact task"}],
+            })),
+        )
+        .await?;
+    let turn: codex_app_server_protocol::TurnStartResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+    let turn_id = turn.turn.id;
+    let pid = match work {
+        LiveWork::QuotaWait => {
+            timeout(DEFAULT_READ_TIMEOUT, async {
+                loop {
+                    let warning: codex_app_server_protocol::WarningNotification =
+                        app.read_notification("warning").await?;
+                    if warning.thread_id.as_ref() == Some(&thread_id)
+                        && warning
+                            .message
+                            .ends_with(codex_protocol::protocol::USAGE_LIMIT_WAIT_HINT)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
+            None
+        }
+        LiveWork::Command => Some(
+            timeout(DEFAULT_READ_TIMEOUT, async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(cwd.path().join("started"))
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await?,
+        ),
+    };
+    assert_eq!(inference.requests().len(), 1);
+
+    let id = app
+        .send_request(
+            "accountSession/switch",
+            Some(json!({
+                "sessionId": "user-123",
+                "accountId": WORKSPACE_ID_SECOND_ALLOWED,
+                "allowBrowserLogin": true,
+            })),
+        )
+        .await?;
+    let (account, token) = if scenario == SwitchScenario::Success {
+        let switched: AccountSessionsResponse =
+            timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+        assert_eq!(
+            switched.sessions[0].selected_workspace_account_id.as_deref(),
+            Some(WORKSPACE_ID_SECOND_ALLOWED)
+        );
+        (WORKSPACE_ID_SECOND_ALLOWED, access_token.as_str())
+    } else {
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert!(error.error.message.contains("Workspace validation failed"));
+        assert_eq!(load_file_auth(home.path())?, Some(original));
+        if work == LiveWork::QuotaWait {
+            // A failed switch must leave the old wait intact, never retry on the
+            // unvalidated destination, and accept a retry for this same turn.
+            assert_eq!(inference.requests().len(), 1);
+            let id = app
+                .send_request(
+                    "turn/retryUsageLimit",
+                    Some(json!({"threadId": thread_id, "turnId": turn_id})),
+                )
+                .await?;
+            let retry: codex_app_server_protocol::TurnRetryUsageLimitResponse =
+                timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+            assert!(retry.retried);
+        }
+        (WORKSPACE_ID_INITIAL, "original-token")
+    };
+    if pid.is_some() {
+        std::fs::write(cwd.path().join("release"), b"")?;
+    }
+    let completed: TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.thread_id, thread_id);
+    assert_eq!(completed.turn.id, turn_id);
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+
+    let requests = inference.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("chatgpt-account-id").as_deref(),
+        Some(WORKSPACE_ID_INITIAL)
+    );
+    assert_eq!(
+        requests[1].header("chatgpt-account-id").as_deref(),
+        Some(account)
+    );
+    assert_eq!(
+        requests[1].header("authorization"),
+        Some(format!("Bearer {token}"))
+    );
+    if scenario == SwitchScenario::Success {
+        assert_eq!(requests[1].header("x-codex-turn-state"), None);
+    }
+    if let Some(pid) = pid {
+        let output = requests[1]
+            .function_call_output_content_and_success("live-command")
+            .and_then(|(text, _)| text)
+            .expect("the original command returned its output");
+        assert!(output.contains(&format!("survived-{pid}")), "{output}");
+    } else {
+        assert_eq!(
+            requests[0].body_json()["input"],
+            requests[1].body_json()["input"]
+        );
+    }
 }

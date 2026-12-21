@@ -359,7 +359,14 @@ async fn run_compact_task_inner_impl(
                 return Err(e);
             }
             Err(e) if crate::usage_limit_wait::should_wait(&e, &turn_context) => {
-                crate::usage_limit_wait::wait(&mut usage_limit_reset_at, e, &sess, &turn_context).await?;
+                crate::usage_limit_wait::wait(
+                    &mut usage_limit_reset_at,
+                    client_session.request_workspace_epoch(&sess.services.auth_manager),
+                    e,
+                    &sess,
+                    &turn_context,
+                )
+                .await?;
             }
             Err(e) if retries < max_retries => {
                 retries += 1;
