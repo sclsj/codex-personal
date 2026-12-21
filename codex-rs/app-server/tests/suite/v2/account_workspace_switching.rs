@@ -10,6 +10,7 @@ use wiremock::matchers::body_json;
 enum SwitchScenario {
     Success,
     MissingWorkspace,
+    RollbackUnavailable,
     DuplicateWorkspace,
     InvalidRouting,
     Unauthorized,
@@ -27,7 +28,16 @@ struct SwitchFixture {
     access_token: String,
 }
 
-async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<SwitchFixture> {
+async fn switch_fixture(
+    scenario: SwitchScenario,
+    seamless: bool,
+    from_business: bool,
+) -> Result<SwitchFixture> {
+    let (old_plan, new_plan) = if from_business {
+        ("business", "plus")
+    } else {
+        ("plus", "business")
+    };
     let home = TempDir::new()?;
     let backend = MockServer::start().await;
     Mock::given(path("/backend-api/wham/settings/user"))
@@ -61,7 +71,7 @@ async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<Swit
         home.path(),
         ChatGptAuthFixture::new("original-token")
             .email("person@example.com")
-            .plan_type("plus")
+            .plan_type(old_plan)
             .chatgpt_user_id("user-123")
             .chatgpt_account_id(WORKSPACE_ID_INITIAL)
             .account_id(WORKSPACE_ID_INITIAL),
@@ -72,7 +82,7 @@ async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<Swit
         &ChatGptIdTokenClaims::new()
             .chatgpt_user_id("user-123")
             .chatgpt_account_id(WORKSPACE_ID_SECOND_ALLOWED)
-            .plan_type("business"),
+            .plan_type(new_plan),
     )?;
     let rejected_before_exchange = matches!(
         scenario,
@@ -95,15 +105,15 @@ async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<Swit
         .await;
     let refresh_url = format!("{}/oauth/token", backend.uri());
     let source = json!({
-        "structure": "personal",
-        "plan_type": "plus",
+        "structure": if from_business { "workspace" } else { "personal" },
+        "plan_type": old_plan,
         "id": WORKSPACE_ID_INITIAL,
         "workspace_backend_origin": "https://chatgpt.com",
         "account_routing_override": "NO_CONSTRAINT",
     });
     let mut target = json!({
-        "structure": "workspace",
-        "plan_type": "business",
+        "structure": if from_business { "personal" } else { "workspace" },
+        "plan_type": new_plan,
         "id": WORKSPACE_ID_SECOND_ALLOWED,
         "workspace_backend_origin": "https://chatgpt.com",
         "account_routing_override": "NO_CONSTRAINT",
@@ -119,7 +129,7 @@ async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<Swit
         .mount(&backend)
         .await;
     let target_memberships = match scenario {
-        SwitchScenario::MissingWorkspace => vec![],
+        SwitchScenario::MissingWorkspace | SwitchScenario::RollbackUnavailable => vec![],
         SwitchScenario::DuplicateWorkspace => vec![target.clone(), target],
         SwitchScenario::InvalidRouting => {
             target["workspace_backend_origin"] = json!("invalid");
@@ -141,13 +151,15 @@ async fn switch_fixture(scenario: SwitchScenario, seamless: bool) -> Result<Swit
         &ChatGptIdTokenClaims::new()
             .chatgpt_user_id("user-123")
             .chatgpt_account_id(WORKSPACE_ID_INITIAL)
-            .plan_type("plus"),
+            .plan_type(old_plan),
     )?;
     Mock::given(path("/backend-api/accounts/switch-workspace-token"))
         .and(body_json(json!({"workspace_id": WORKSPACE_ID_INITIAL})))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"access_token":original_token})),
-        )
+        .respond_with(if scenario == SwitchScenario::RollbackUnavailable {
+            ResponseTemplate::new(503)
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"access_token":original_token}))
+        })
         .expect(u64::from(
             !rejected_before_exchange && scenario != SwitchScenario::Success,
         ))
@@ -206,7 +218,7 @@ async fn workspace_switch_validates_and_preserves_managed_login(
         home,
         original,
         access_token,
-    } = switch_fixture(scenario, /*seamless*/ false).await?;
+    } = switch_fixture(scenario, /*seamless*/ false, /*from_business*/ false).await?;
     let inference = if scenario == SwitchScenario::Success {
         let command = json!({
             "cmd": "echo workspace-switch",
@@ -561,14 +573,17 @@ enum LiveWork {
     Command,
 }
 
-#[test_case(LiveWork::QuotaWait, SwitchScenario::Success; "wakes_quota_wait_without_input")]
-#[test_case(LiveWork::QuotaWait, SwitchScenario::MissingWorkspace; "rollback_retains_quota_wait")]
-#[test_case(LiveWork::Command, SwitchScenario::Success; "preserves_running_command")]
-#[test_case(LiveWork::Command, SwitchScenario::MissingWorkspace; "rollback_preserves_running_command")]
+#[test_case(LiveWork::QuotaWait, SwitchScenario::Success, false; "wakes_quota_wait_without_input")]
+#[test_case(LiveWork::QuotaWait, SwitchScenario::Success, true; "business_to_plus_after_five_hour_limit")]
+#[test_case(LiveWork::QuotaWait, SwitchScenario::MissingWorkspace, false; "rollback_retains_quota_wait")]
+#[test_case(LiveWork::QuotaWait, SwitchScenario::RollbackUnavailable, false; "failed_remote_rollback_restores_local_wait")]
+#[test_case(LiveWork::Command, SwitchScenario::Success, false; "preserves_running_command")]
+#[test_case(LiveWork::Command, SwitchScenario::MissingWorkspace, false; "rollback_preserves_running_command")]
 #[tokio::test]
 async fn seamless_workspace_switch_keeps_live_turn(
     work: LiveWork,
     scenario: SwitchScenario,
+    from_business: bool,
 ) -> Result<()> {
     if cfg!(not(unix)) && work == LiveWork::Command {
         return Ok(());
@@ -579,7 +594,7 @@ async fn seamless_workspace_switch_keeps_live_turn(
         home,
         original,
         access_token,
-    } = switch_fixture(scenario, /*seamless*/ true).await?;
+    } = switch_fixture(scenario, /*seamless*/ true, from_business).await?;
     let cwd = TempDir::new()?;
     let first_response = match work {
         LiveWork::QuotaWait => ResponseTemplate::new(429)
@@ -587,8 +602,8 @@ async fn seamless_workspace_switch_keeps_live_turn(
             .set_body_json(json!({
                 "error": {
                     "type": "usage_limit_reached",
-                    "resets_at": Utc::now().timestamp() + 604800,
-                    "plan_type": "plus"
+                    "resets_at": Utc::now().timestamp() + if from_business { 18000 } else { 604800 },
+                    "plan_type": if from_business { "business" } else { "plus" }
                 }
             })),
         LiveWork::Command => {
@@ -753,4 +768,5 @@ async fn seamless_workspace_switch_keeps_live_turn(
             requests[1].body_json()["input"]
         );
     }
+    Ok(())
 }

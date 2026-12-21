@@ -172,15 +172,15 @@ impl AccountRequestProcessor {
             .map_err(|error| invalid_request(error.to_string()))?;
         let preserve = self.config.features.enabled(Feature::SeamlessWorkspaceSwitch);
         let source_id = auth.get_account_id();
-        let source = memberships
+        let mut sources = memberships
             .accounts
             .iter()
-            .find(|entry| Some(&entry.id) == source_id.as_ref());
-        let eligible = source.is_some_and(|source| {
+            .filter(|entry| Some(&entry.id) == source_id.as_ref());
+        let eligible = sources.next().is_some_and(|source| {
             !source.is_deactivated
                 && !source.is_fedramp_compliant_workspace
-                && plus_business_pair(source.plan_type, target.plan_type)
-        });
+                && plus_business_pair(source.plan_type.or_else(|| auth.account_plan_type()), target.plan_type)
+        }) && sources.next().is_none();
         if target.can_access_with_session == Some(false) {
             if !params.allow_browser_login {
                 return Err(invalid_request(
@@ -220,8 +220,15 @@ impl AccountRequestProcessor {
             return tokio::spawn(async move {
                 let _pause = pause;
                 let _gate = processor.auth_manager.workspace_switch_permit().await;
-                if processor.auth_manager.auth_cached().and_then(|auth| auth.get_account_id()) != source_id {
-                    return Err(invalid_request("Authentication changed during workspace switching"));
+                if processor
+                    .auth_manager
+                    .auth_cached()
+                    .and_then(|auth| auth.get_account_id())
+                    != source_id
+                {
+                    return Err(invalid_request(
+                        "Authentication changed during workspace switching",
+                    ));
                 }
                 processor.exchange_workspace(params, /*live*/ true).await
             })
@@ -278,7 +285,9 @@ impl AccountRequestProcessor {
                 )
                 .await;
             }
-            rollback.map_err(|rollback| internal_error(format!("Workspace validation failed: {error}; could not restore the previous workspace: {rollback}")))?;
+            rollback.map_err(|rollback| {
+                internal_error(format!("Workspace validation failed: {error}. Rollback: {rollback}"))
+            })?;
             return Err(internal_error(format!(
                 "Workspace validation failed: {error}"
             )));

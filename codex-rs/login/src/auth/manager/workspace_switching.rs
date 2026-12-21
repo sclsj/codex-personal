@@ -283,15 +283,25 @@ impl AuthManager {
             .as_deref()
             .ok_or_else(|| io::Error::other("Missing selected user"))?;
         // The exchange also selects the workspace used by the server on the next refresh.
-        self.exchange_workspace_token(&selected.access_token, previous_workspace, user)
-            .await?;
+        // A network failure while changing the server's refresh preference must not
+        // leave live turns using an unvalidated workspace. Restore the original grant
+        // locally only if the selected grant is still current. Report remote failure
+        // separately because a future token refresh may require a fresh login.
+        let remote = self
+            .exchange_workspace_token(&selected.access_token, previous_workspace, user)
+            .await;
         let result = replace_if_current(
             switched.storage.as_ref(),
             &switched.selected,
             &switched.previous,
         );
         self.reload().await;
-        result
+        result?;
+        remote.map(|_| ()).map_err(|error| {
+            io::Error::other(format!(
+                "Local credentials restored, but server workspace restoration failed: {error}"
+            ))
+        })
     }
 
     pub(super) async fn exchange_workspace_token(
