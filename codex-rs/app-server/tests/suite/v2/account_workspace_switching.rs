@@ -595,7 +595,9 @@ async fn seamless_workspace_switch_keeps_live_turn(
         original,
         access_token,
     } = switch_fixture(scenario, /*seamless*/ true, from_business).await?;
-    let cwd = TempDir::new()?;
+    // start_thread supplies its own executor environment independently of thread.cwd.
+    // Synchronize with the shell in that environment's actual working directory.
+    let cwd = app.auto_env()?.cwd().to_path_buf();
     let first_response = match work {
         LiveWork::QuotaWait => ResponseTemplate::new(429)
             .insert_header("x-codex-active-limit", "codex")
@@ -611,6 +613,7 @@ async fn seamless_workspace_switch_keeps_live_turn(
             // loop in case the test process exits before writing the release file.
             let command = json!({
                 "cmd": "echo $$ > started; i=0; while [ ! -e release ]; do i=$((i+1)); [ $i -lt 600 ] || exit 1; sleep 0.1; done; echo survived-$$",
+                "workdir": cwd.to_string_lossy(),
                 "shell": "/bin/sh",
                 "login": false,
                 "yield_time_ms": 60000,
@@ -634,7 +637,7 @@ async fn seamless_workspace_switch_keeps_live_turn(
     let started = app
         .start_thread(codex_app_server_protocol::ThreadStartParams {
             model: Some("mock-model".into()),
-            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
             ..Default::default()
         })
         .await?;
@@ -672,7 +675,7 @@ async fn seamless_workspace_switch_keeps_live_turn(
         LiveWork::Command => Some(
             timeout(DEFAULT_READ_TIMEOUT, async {
                 loop {
-                    if let Ok(text) = std::fs::read_to_string(cwd.path().join("started"))
+                    if let Ok(text) = std::fs::read_to_string(cwd.join("started"))
                         && let Ok(pid) = text.trim().parse::<u32>()
                     {
                         break pid;
@@ -728,7 +731,7 @@ async fn seamless_workspace_switch_keeps_live_turn(
         (WORKSPACE_ID_INITIAL, "original-token")
     };
     if pid.is_some() {
-        std::fs::write(cwd.path().join("release"), b"")?;
+        std::fs::write(cwd.join("release"), b"")?;
     }
     let completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
