@@ -1,0 +1,44 @@
+name: Check workspace switching in the packaged CLI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["auto-resume-usage-limit-*"]
+    paths:
+      - ".github/workflows/personal-switch-smoke.yml"
+      - ".github/scripts/personal-switch-smoke.mjs"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  desktop-clients:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the most recent successful package from this branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow personal-macos.yml \
+            --branch "$GITHUB_REF_NAME" --event push --status success --limit 1 \
+            --json databaseId,headSha --jq '.[0]')
+          id=$(jq -er .databaseId <<< "$run")
+          sha=$(jq -er .headSha <<< "$run")
+          echo "Testing build $sha from run $id" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n codex-personal-aarch64-apple-darwin -D "$RUNNER_TEMP/build"
+          cd "$RUNNER_TEMP/build"
+          shasum -a 256 -c *.sha256
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf *.tar.gz -C "$RUNNER_TEMP/package"
+          jq -e --arg sha "$sha" '.customBuild == $sha' "$RUNNER_TEMP/package/codex-package.json"
+      - name: Exercise concurrent WebSocket clients and a loopback account server
+        timeout-minutes: 5
+        run: |
+          node --version
+          node .github/scripts/personal-switch-smoke.mjs "$RUNNER_TEMP/package/bin/codex"
