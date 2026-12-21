@@ -27,6 +27,8 @@ const history = new Map();
 const exchanges = [];
 let mode = 'normal';
 let lateResponse;
+let rollbackResponse;
+let streamResponse;
 let failure;
 const json = (res, code, value) => {
   res.writeHead(code, { 'Content-Type': 'application/json' });
@@ -57,6 +59,7 @@ const backend = http.createServer(async (req, res) => {
     const path = req.url.split('?')[0];
     const account = req.headers['chatgpt-account-id'];
     if (path === '/backend-api/wham/accounts/check') {
+      if (mode === 'invalid' && account === business) return json(res, 200, { accounts: [] });
       return json(res, 200, { accounts: [plus, business].map(id => ({
         id, structure: id === plus ? 'personal' : 'workspace', plan_type: plan(id),
         workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT',
@@ -65,7 +68,7 @@ const backend = http.createServer(async (req, res) => {
     }
     if (path === '/backend-api/wham/settings/user' || path === '/backend-api/wham/config/bundle')
       return json(res, 200, {});
-    if (path === '/backend-api/ps/plugins/installed') return json(res, 200, { data: [] });
+    if (path === '/backend-api/ps/plugins/installed') return json(res, 200, { plugins: [] });
     if (path === '/v1/models') return json(res, 200, { models: [] });
     if (path !== '/backend-api/accounts/switch-workspace-token' && path !== '/v1/responses')
       return json(res, 404, {});
@@ -93,6 +96,16 @@ const backend = http.createServer(async (req, res) => {
     }
     attempts.push({ input: body.input, account });
     console.log(label, 'attempt', attempts.length, 'on', plan(account));
+    if (label === 'ROLLBACK' && attempts.length === 1) {
+      rollbackResponse = res;
+      return;
+    }
+    if (label === 'STREAM' && attempts.length === 1) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-codex-turn-state': 'old-workspace' });
+      res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"old"}}\n\n');
+      streamResponse = res;
+      return;
+    }
     if (label === 'LATE' && attempts.length === 1) {
       lateResponse = res;
       return;
@@ -202,8 +215,6 @@ try {
   await paused(desktop, both);
   const other = await start(terminal, 'OTHER');
   await paused(terminal, other);
-  const late = await start(terminal, 'LATE');
-  await until(() => lateResponse, 'held response');
 
   await change(plus);
   mode = 'sso';
@@ -217,10 +228,27 @@ try {
   assert.equal(history.get('OTHER').length, 1);
   console.log('PASS same workspace, SSO and denied exchange leave paused work alone');
 
+  const rollback = await start(terminal, 'ROLLBACK');
+  await until(() => rollbackResponse, 'request during rollback');
+  mode = 'invalid';
+  await assert.rejects(change(business), /Workspace validation failed/);
+  assert.equal(selected(), plus);
+  await completed(terminal, rollback);
+  assert.equal(history.get('BOTH').length, 1);
+  assert.equal(history.get('OTHER').length, 1);
+  console.log('PASS validation rollback retries only the interrupted request on Plus');
+
   mode = 'normal';
+  const late = await start(terminal, 'LATE');
+  await until(() => lateResponse, 'pending HTTP response');
+  const stream = await start(terminal, 'STREAM');
+  await until(() => streamResponse, 'open SSE stream');
   await change(business);
   assert.equal(selected(), business);
-  limit(lateResponse, plus);
+  if (!lateResponse.destroyed) limit(lateResponse, plus);
+  await completed(terminal, late);
+  await completed(terminal, stream);
+  console.log('PASS both pending and streaming requests survive the switch');
 
   await completed(terminal, other);
   await paused(desktop, both, 2);
@@ -232,10 +260,10 @@ try {
   await change(plus);
   await completed(desktop, both);
   await completed(reconnected, both);
-  await completed(terminal, late);
   assert.equal(selected(), plus);
-  assert.deepEqual(exchanges, [business, business, plus]);
+  assert.deepEqual(exchanges, [business, business, plus, business, plus]);
   for (const [label, expected] of Object.entries({
+    ROLLBACK: [plus, plus], STREAM: [plus, business],
     DONE: [plus], STOP: [plus], OTHER: [plus, business], LATE: [plus, business], BOTH: [plus, business, plus],
   })) assert.deepEqual(history.get(label).map(r => r.account), expected, label);
   for (const client of [terminal, desktop, reconnected]) {
