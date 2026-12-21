@@ -63,7 +63,7 @@ jobs:
         run: |
           unset NO_COLOR TERM_PROGRAM
           cargo test --config "$RUNNER_TEMP/v8.toml" --locked --no-fail-fast -p codex-core --lib -- \
-            workspace_routing_state drain_tests output_collection_stays_bounded indefinite_poll_allows_remote_final_drain_without_pipe_closure \
+            workspace_routing_state business_fast drain_tests output_collection_stays_bounded indefinite_poll_allows_remote_final_drain_without_pipe_closure \
             finite_poll_retains_its_own_remote_output_deadline usage_limit_wait config_schema_matches_fixture openai_client_version \
             code_mode_output_token_limit code_mode_config_updates_exec_description create_wait_tool_matches_expected_spec \
             wake_summaries_distinguish multi_agent_v2_wait_agent wait_agent write_stdin unified_exec
@@ -195,7 +195,7 @@ jobs:
       - name: Exercise workspace switches against the newly packaged app server
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 5
-        run: node ../.github/scripts/personal-switch-smoke.mjs "$RUNNER_TEMP/package/bin/codex"
+        run: node ../.github/scripts/personal-switch-smoke.mjs "$RUNNER_TEMP/package/bin/codex" --business-fast
 
       - name: Verify version reporting and Astra discovery against a loopback server
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}

@@ -1910,6 +1910,11 @@ impl Session {
                 workspace_routing.as_ref().clone(),
                 extensions.model_request_contributors().to_vec(),
             )
+            .with_business_fast_opt_out(
+                (config.features.enabled(Feature::SeamlessWorkspaceSwitch)
+                    && config.features.enabled(Feature::FastMode))
+                .then(|| config.codex_home.join("disable-business-fast").into_path_buf()),
+            )
             .with_executed_tool_calls(executed_tool_calls.clone())
             .with_restored_history(matches!(
                 &initial_history,

@@ -1,5 +1,36 @@
 # Personal Codex CLI
 
+## Plus and Business in the same managed ChatGPT login
+
+Enable these settings in the shared app server's Codex home when deploying the build.
+Merge them into the existing features table if it already exists.
+
+```toml
+[features]
+seamless_workspace_switch = true
+auto_resume_usage_limits = true
+```
+
+Switch with the desktop workspace picker. Running commands stay alive. A model
+request interrupted by the switch can retry on the selected workspace, sending
+the current chat context there. A quota wait with a reset time retries the same
+turn after a successful switch, without a new chat message. Manual Stop stays
+stopped. If the target fails validation, Codex attempts to restore the original
+workspace and leaves quota waits paused. A switch requiring browser sign-in
+is refused while chats are loaded.
+
+With both seamless switching and the normal Fast capability enabled, eligible
+models use Fast on Business (including legacy Team) and standard speed on Plus
+during December 2026 in Shanghai. This applies to requests from existing chats
+and to retries. It leaves explicit Flex and other specialized tiers alone.
+The desktop picker still shows the saved setting.
+
+To disable the automatic speed rule immediately for future requests, create
+`disable-business-fast` in the shared server's Codex home. With the default home,
+run `touch ~/.codex/disable-business-fast`. Remove that file to re-enable the rule.
+The override expires at 00:00 on January 1, 2027 in Shanghai. Disabling it or
+reaching that time restores your configured speed. The override never saves Fast.
+
 ## Code Mode output budgets
 
 Set a shared budget near the top of `config.toml`, before any section headers.

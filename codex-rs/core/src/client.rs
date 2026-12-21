@@ -33,6 +33,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+#[path = "client_business_fast.rs"]
+mod business_fast;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
@@ -306,6 +308,7 @@ pub struct ModelClient {
     event_sender: Option<Sender<ProtocolEvent>>,
     http_client_factory: HttpClientFactory,
     restored_history: bool,
+    business_fast_opt_out: Option<std::path::PathBuf>,
     request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
     executed_tool_calls: Option<ExecutedToolCalls>,
     // Resolved once when the session is created, like other session feature flags.
@@ -658,6 +661,7 @@ impl ModelClient {
             event_sender: None,
             http_client_factory,
             restored_history: false,
+            business_fast_opt_out: None,
             request_contributors,
             executed_tool_calls: None,
             api_key_cyber_access_programs:
@@ -1848,14 +1852,16 @@ impl ModelClientSession {
             let responses_headers = self
                 .client
                 .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+            let tier = self
+                .client
+                .workspace_service_tier(client_setup.auth.as_ref(), service_tier.clone())
+                .await;
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
                 &responses_headers,
                 &model_info.slug,
-                model_info
-                    .service_tier_for_request(service_tier.clone())
-                    .as_deref(),
+                model_info.service_tier_for_request(tier).as_deref(),
             );
             match self
                 .websocket_connection(WebsocketConnectParams {
@@ -2113,7 +2119,9 @@ impl ResponsesHttpExecutor<'_> {
                 model_info,
                 effort.clone(),
                 summary,
-                service_tier.clone(),
+                self.client
+                    .workspace_service_tier(client_setup.auth.as_ref(), service_tier.clone())
+                    .await,
                 responses_metadata,
                 include_internal,
             )?;
@@ -2312,7 +2320,9 @@ impl ModelClientSession {
                 model_info,
                 effort.clone(),
                 summary,
-                service_tier.clone(),
+                self.client
+                    .workspace_service_tier(client_setup.auth.as_ref(), service_tier.clone())
+                    .await,
                 responses_metadata,
                 include_internal,
             )?;

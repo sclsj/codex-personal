@@ -9,8 +9,10 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const binary = process.argv[2];
+const verifyFast = process.argv.includes('--business-fast');
 assert(binary && isAbsolute(binary));
 const home = mkdtempSync(join(tmpdir(), 'codex-workspaces-'));
+const offFile = join(home, 'disable-business-fast');
 const user = 'synthetic-user';
 const plus = 'mock-personal';
 const business = 'mock-business';
@@ -84,10 +86,18 @@ const backend = http.createServer(async (req, res) => {
       return json(res, 200, { access_token: jwt(target) });
     }
 
-    const label = JSON.stringify(body.input).match(/SWITCH_PROBE_([A-Z]+)/)?.[1];
+    const label = [...JSON.stringify(body.input).matchAll(/SWITCH_PROBE_([A-Z]+)/g)].at(-1)?.[1];
     assert(label, 'unexpected inference request');
     assert([plus, business].includes(account));
     assert.equal(req.headers.authorization, 'Bearer ' + jwt(account));
+    if (verifyFast) {
+      const now = Date.now();
+      const active = now >= Date.parse('2026-12-01T00:00:00+08:00') && now < Date.parse('2027-01-01T00:00:00+08:00');
+      const fast = active && account === business && label !== 'OFF';
+      console.log(label, plan(account), 'tier', body.service_tier ?? 'standard');
+      assert.equal(body.service_tier ?? null, fast ? 'priority' : null, label + ' request tier');
+      assert.equal(req.headers['x-codex-routing-hint'], 'model=mock-model' + (fast ? ';tier=priority' : ''), label + ' routing');
+    }
     const attempts = history.get(label) ?? [];
     history.set(label, attempts);
     if (attempts.length) {
@@ -110,7 +120,7 @@ const backend = http.createServer(async (req, res) => {
       lateResponse = res;
       return;
     }
-    if (label === 'DONE') return finish(res, label);
+    if (['DONE', 'OFF', 'BACK'].includes(label)) return finish(res, label);
     if (attempts.length === 1 || (label === 'BOTH' && attempts.length === 2))
       return limit(res, account);
     return finish(res, label);
@@ -125,13 +135,21 @@ writeFileSync(authFile, JSON.stringify({
   auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
   tokens: { id_token: jwt(plus), access_token: jwt(plus), refresh_token: 'fixture', account_id: plus },
 }));
+const catalogPath = join(home, 'catalog.json');
+if (verifyFast) {
+  const catalog = JSON.parse(readFileSync(new URL('../../codex-rs/models-manager/models.json', import.meta.url)));
+  const model = catalog.models.find(m => m.service_tiers?.some(tier => tier.id === 'priority'));
+  assert(model);
+  writeFileSync(catalogPath, JSON.stringify({ models: [{ ...model, slug: 'mock-model', prefer_websockets: false, use_responses_lite: false }] }));
+}
 writeFileSync(join(home, 'config.toml'), [
+  ...(verifyFast ? ['model_catalog_json = ' + JSON.stringify(catalogPath), 'service_tier = "default"'] : []),
   'model = "mock-model"', 'model_provider = "fixture"', 'approval_policy = "never"',
   'sandbox_mode = "read-only"', 'cli_auth_credentials_store = "file"',
   'chatgpt_base_url = "' + base + '/backend-api"', 'suppress_unstable_features_warning = true',
   '[features]', 'seamless_workspace_switch = true', 'auto_resume_usage_limits = true',
-  'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
-  '[analytics]', 'enabled = false', '[model_providers.fixture]', 'name = "Fixture"',
+  'enable_request_compression = false', 'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
+  '[analytics]', 'enabled = false', '[model_providers.fixture]', verifyFast ? 'name = "OpenAI"' : 'name = "Fixture"',
   'base_url = "' + base + '/v1"', 'wire_api = "responses"', 'requires_openai_auth = true',
   'supports_websockets = false', 'request_max_retries = 0', 'stream_max_retries = 0',
 ].join('\n'));
@@ -188,14 +206,17 @@ async function start(client, label) {
   const { thread } = await client.call('thread/start', {
     cwd: home, environments: [{ environmentId: 'local', cwd: home }], model: 'mock-model',
   });
+  return startTurn(client, thread.id, label);
+}
+async function startTurn(client, threadId, label) {
   const { turn } = await client.call('turn/start', {
-    threadId: thread.id, input: [{ type: 'text', text: 'SWITCH_PROBE_' + label }],
+    threadId, input: [{ type: 'text', text: 'SWITCH_PROBE_' + label }],
   });
-  return { label, threadId: thread.id, turnId: turn.id };
+  return { label, threadId, turnId: turn.id };
 }
 async function completed(client, task, status = 'completed') {
   const event = await until(() => client.messages.find(m => m.method === 'turn/completed' &&
-    m.params.threadId === task.threadId), task.label + ' completion');
+    m.params.threadId === task.threadId && m.params.turn.id === task.turnId), task.label + ' completion');
   assert.equal(event.params.turn.id, task.turnId);
   assert.equal(event.params.turn.status, status, task.label + ': ' + JSON.stringify(event.params.turn.error));
 }
@@ -253,6 +274,16 @@ try {
   await completed(terminal, other);
   await paused(desktop, both, 2);
   console.log('PASS concurrent waits and second exhausted workspace');
+
+  if (verifyFast) {
+    writeFileSync(offFile, '');
+    await completed(terminal, await startTurn(terminal, other.threadId, 'OFF'));
+    rmSync(offFile);
+    await completed(terminal, await startTurn(terminal, other.threadId, 'BACK'));
+    assert.deepEqual(history.get('OFF').map(r => r.account), [business]);
+    assert.deepEqual(history.get('BACK').map(r => r.account), [business]);
+    console.log('PASS live Fast opt-out and restoration in the same chat');
+  }
 
   const reconnected = await connect('fixture-reconnect');
   await reconnected.call('thread/resume', { threadId: both.threadId, excludeTurns: true });
