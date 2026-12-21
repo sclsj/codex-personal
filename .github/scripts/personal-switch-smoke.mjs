@@ -65,6 +65,7 @@ const backend = http.createServer(async (req, res) => {
     }
     if (path === '/backend-api/wham/settings/user' || path === '/backend-api/wham/config/bundle')
       return json(res, 200, {});
+    if (path === '/backend-api/ps/plugins/installed') return json(res, 200, { data: [] });
     if (path === '/v1/models') return json(res, 200, { models: [] });
     if (path !== '/backend-api/accounts/switch-workspace-token' && path !== '/v1/responses')
       return json(res, 404, {});
@@ -145,7 +146,12 @@ async function connect(name) {
   const socket = new WebSocket(url);
   sockets.push(socket);
   const messages = [];
-  socket.onmessage = event => messages.push(JSON.parse(event.data));
+  socket.onmessage = event => {
+    const msg = JSON.parse(event.data);
+    if (msg.method === 'error' || msg.method === 'turn/completed')
+      console.log(name, msg.method, msg.params.turn?.status, msg.params.turn?.error ?? msg.params.error ?? '');
+    messages.push(msg);
+  };
   socket.onerror = () => { failure = new Error('Failed WebSocket connection for ' + name); };
   await until(() => socket.readyState === WebSocket.OPEN, 'connection');
   let id = 0;
@@ -178,7 +184,7 @@ async function completed(client, task, status = 'completed') {
   const event = await until(() => client.messages.find(m => m.method === 'turn/completed' &&
     m.params.threadId === task.threadId), task.label + ' completion');
   assert.equal(event.params.turn.id, task.turnId);
-  assert.equal(event.params.turn.status, status);
+  assert.equal(event.params.turn.status, status, task.label + ': ' + JSON.stringify(event.params.turn.error));
 }
 try {
   const desktop = await connect('fixture-desktop');
@@ -215,10 +221,10 @@ try {
   await change(business);
   assert.equal(selected(), business);
   limit(lateResponse, plus);
-  await completed(terminal, late);
+
   await completed(terminal, other);
   await paused(desktop, both, 2);
-  console.log('PASS concurrent waits, late 429 and second exhausted workspace');
+  console.log('PASS concurrent waits and second exhausted workspace');
 
   const reconnected = await connect('fixture-reconnect');
   await reconnected.call('thread/resume', { threadId: both.threadId, excludeTurns: true });
@@ -226,6 +232,7 @@ try {
   await change(plus);
   await completed(desktop, both);
   await completed(reconnected, both);
+  await completed(terminal, late);
   assert.equal(selected(), plus);
   assert.deepEqual(exchanges, [business, business, plus]);
   for (const [label, expected] of Object.entries({
