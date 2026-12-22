@@ -29,7 +29,21 @@ const held = new Map();
 const refreshing = new Map();
 const children = [];
 let failure;
-let probeMismatch = false;
+let mismatch;
+// Test-only identity check. The real client must make this check before
+// committing or dispatching a new grant, even if OAuth omitted the ID token.
+function matchesPin(tokens, account) {
+  if (tokens?.account_id !== account || tokens.login_owner_id !== 'login-' + account) return false;
+  for (const jwt of [tokens.access_token, tokens.id_token]) {
+    try {
+      const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url'))['https://api.openai.com/auth'];
+      if (claims.chatgpt_account_id !== account || claims.chatgpt_user_id !== 'same-user') return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 const json = (res, code, value) => {
   res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(value));
@@ -48,8 +62,10 @@ function complete(res, label) {
 
 function rotate(account, res) {
   const next = ++generation[account];
-  const access = jwt(probeMismatch ? 'business' : account, next);
-  json(res, 200, { access_token: access, id_token: access, refresh_token: account + '-' + next });
+  const fault = account === 'personal' && mismatch;
+  const access = jwt(fault ? 'business' : account, next);
+  json(res, 200, { access_token: access, ...(fault === 'access-only' ? {} : { id_token: access }),
+    refresh_token: account + '-' + next });
 }
 
 const backend = http.createServer(async (req, res) => {
@@ -196,6 +212,7 @@ async function open(account) {
   const saved = () => JSON.parse(readFileSync(file)).tokens;
   function verify() {
     const tokens = saved();
+    assert(matchesPin(tokens, account), 'identity check rejected a valid rotation');
     assert.equal(tokens.account_id, account);
     assert.equal(tokens.access_token, jwt(account, generation[account]));
     assert.equal(tokens.refresh_token, account + '-' + generation[account]);
@@ -242,14 +259,29 @@ try {
 
   // Characterize a workspace mismatch without using the returned credentials for inference.
   // This fault injection is not a claim about what the real issuer returns.
-  probeMismatch = true;
-  const reply = await refresh(p).catch(() => null);
-  assert.equal(generation.personal, 3);
-  console.log('DIAGNOSTIC account/read after simulated mismatch:', reply?.account?.planType ?? 'unavailable');
-  const saved = p.saved();
-  console.log('DIAGNOSTIC wrong-workspace grant persisted:', saved.access_token === jwt('business', 3),
-    'stored account still Personal:', saved.account_id === 'personal');
+  const businessLive = await b.start('BFAULTLIVE');
+  await until(() => held.has('BFAULTLIVE'), 'Business stream during Personal mismatch');
+  for (const fault of ['access-only', 'access-and-id']) {
+    mismatch = fault;
+    const next = generation.personal + 1;
+    const reply = await refresh(p).catch(() => null);
+    assert.equal(generation.personal, next);
+    const saved = p.saved();
+    const persisted = saved.access_token === jwt('business', next);
+    console.log('DIAGNOSTIC', fault, 'reported plan:', reply?.account?.planType ?? 'unavailable',
+      'mismatched grant persisted:', persisted, 'stored account still Personal:', saved.account_id === 'personal');
+    if (persisted) assert(!matchesPin(saved, 'personal'), 'probe accepted the wrong workspace');
+    else break; // A future client may reject the mismatch before saving it.
+  }
   b.verify();
+  const live = held.get('BFAULTLIVE');
+  assert(!live.destroyed);
+  complete(live, 'BFAULTLIVE');
+  await b.completed(businessLive);
+  await refresh(b);
+  b.verify();
+  await b.completed(await b.start('BHEALTHY'));
+  console.log('PASS Business stream, refresh and new turn survived the fault in the separate Personal store');
   if (failure) throw failure;
 } finally {
   for (const child of children) child.kill('SIGTERM');
