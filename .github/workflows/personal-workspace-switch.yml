@@ -63,7 +63,15 @@ jobs:
             ~/.cargo/git/db
             codex-rs/target/debug
           key: personal-tests-macos-15-arm64-v1-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/Cargo.lock', 'codex-rs/.cargo/config.toml', '.cargo/config.toml') }}
+      - name: Check isolated Personal and Business grants in one process
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-login --lib -- \
+            auth::manager::workspace_switching::tests:: \
+            | tee "$RUNNER_TEMP/grant-tests.log"
+          grep -F 'concurrent_workspace_grants_rotate_independently_in_one_process ... ok' "$RUNNER_TEMP/grant-tests.log"
+          grep -F 'concurrent_workspace_grants_isolate_failed_refresh_and_logout ... ok' "$RUNNER_TEMP/grant-tests.log"
       - name: Check managed workspace switching and empty-input turns
+        if: ${{ !cancelled() }}
         run: |
           cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-app-server --test all -- \
             suite::v2::account::workspace_switching:: \

@@ -361,3 +361,131 @@ async fn workspace_sso_only_commits_for_the_requesting_login_and_workspace() -> 
     assert!(login.storage.load_account_grant()?.is_none());
     Ok(())
 }
+
+// Two independent browser grants for one user. Never copy a rotating refresh
+// token between stores. Only the synthetic account service below receives it.
+async fn workspace_grant(
+    server: &MockServer,
+    account: &str,
+    plan: &str,
+) -> anyhow::Result<(TempDir, Arc<AuthManager>)> {
+    let (home, manager, mut snapshot) = session(server).await?;
+    let tokens = snapshot.tokens.as_mut().unwrap();
+    tokens.access_token = token(account, "user-1", plan);
+    tokens.id_token = parse_chatgpt_jwt_claims(&tokens.access_token)?;
+    tokens.account_id = Some(account.into());
+    tokens.login_owner_id = Some(format!("login-{account}"));
+    tokens.refresh_token = format!("{account}-0");
+    tokens.oauth_provenance = Some(AccountOAuthProvenance {
+        issuer: server.uri(),
+        client_id: "codex-client".into(),
+    });
+    create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    )
+    .save(&snapshot)?;
+    manager.set_forced_chatgpt_workspace_id(Some(vec![account.to_owned()]));
+    manager.reload().await;
+    Ok((home, Arc::new(manager)))
+}
+
+async fn rotation(server: &MockServer, account: &str, plan: &str, round: u32) {
+    let access = format!("{}{round}", token(account, "user-1", plan));
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "grant_type": "refresh_token",
+            "refresh_token": format!("{account}-{}", round - 1),
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": access,
+            "id_token": access,
+            "refresh_token": format!("{account}-{round}"),
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn concurrent_workspace_grants_rotate_independently_in_one_process() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let (_p, personal) = workspace_grant(&server, "personal", "plus").await?;
+    let (_b, business) = workspace_grant(&server, "business", "business").await?;
+    let owners = [personal.auth_owner(), business.auth_owner()];
+    for round in 1..=3 {
+        rotation(&server, "personal", "plus", round).await;
+        rotation(&server, "business", "business", round).await;
+        let p = personal.auth_cached().unwrap();
+        let b = business.auth_cached().unwrap();
+        // Two chats on each workspace reach the same token expiry. Each pair
+        // must converge on one rotation, independently of the other pair.
+        let (p1, b1, p2, b2) = tokio::join!(
+            personal.refresh_token_if_unchanged(&p),
+            business.refresh_token_if_unchanged(&b),
+            personal.refresh_token_if_unchanged(&p),
+            business.refresh_token_if_unchanged(&b),
+        );
+        p1?;
+        b1?;
+        p2?;
+        b2?;
+        for (manager, account, plan) in [
+            (&personal, "personal", AccountPlanType::Plus),
+            (&business, "business", AccountPlanType::Business),
+        ] {
+            manager.reload().await;
+            let auth = manager.auth_cached().unwrap();
+            assert_eq!(auth.get_account_id().as_deref(), Some(account));
+            assert_eq!(auth.get_chatgpt_user_id().as_deref(), Some("user-1"));
+            assert_eq!(auth.account_plan_type(), Some(plan));
+            let tokens = auth.get_token_data()?;
+            assert_eq!(tokens.refresh_token, format!("{account}-{round}"));
+            assert_eq!(
+                parse_chatgpt_jwt_claims(&tokens.access_token)?.chatgpt_account_id.as_deref(),
+                Some(account)
+            );
+            assert_eq!(manager.workspace_epoch(), 0);
+        }
+        assert!(owners.iter().all(AuthOwner::is_current));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn concurrent_workspace_grants_isolate_failed_refresh_and_logout() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let (_p, personal) = workspace_grant(&server, "personal", "plus").await?;
+    let (_b, business) = workspace_grant(&server, "business", "business").await?;
+    let before = personal.auth_cached().unwrap().get_token_data()?;
+    let owner = business.auth_owner();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(json!({"refresh_token": "personal-0"})))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "refresh_token_invalidated"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    rotation(&server, "business", "business", 1).await;
+    let (failed, refreshed) = tokio::join!(personal.refresh_token(), business.refresh_token());
+    assert!(failed.is_err());
+    refreshed?;
+    assert_eq!(personal.auth_cached().unwrap().get_token_data()?, before);
+    personal.logout().await?;
+    assert!(personal.auth_cached().is_none());
+    rotation(&server, "business", "business", 2).await;
+    business.refresh_token().await?;
+    assert!(owner.is_current());
+    assert_eq!(business.workspace_epoch(), 0);
+    let auth = business.auth_cached().unwrap();
+    assert_eq!(auth.get_account_id().as_deref(), Some("business"));
+    assert_eq!(auth.get_token_data()?.refresh_token, "business-2");
+    Ok(())
+}
