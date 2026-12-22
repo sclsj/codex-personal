@@ -14,10 +14,11 @@ assert(binary && isAbsolute(binary));
 const root = mkdtempSync(join(tmpdir(), 'codex-concurrent-'));
 const accounts = ['personal', 'business'];
 const plan = account => account === 'personal' ? 'plus' : 'business';
+const expiry = Math.floor(Date.now() / 1000) + 172800;
 const jwt = (account, generation) => [
   { alg: 'none', typ: 'JWT' },
   { email: 'fixture@example.invalid', jti: account + '-' + generation,
-    exp: Math.floor(Date.now() / 86400000) * 86400 + 172800,
+    exp: expiry,
     'https://api.openai.com/auth': {
       chatgpt_user_id: 'same-user', chatgpt_account_id: account, chatgpt_plan_type: plan(account),
     } },
@@ -102,7 +103,8 @@ const backend = http.createServer(async (req, res) => {
       return json(res, 429, { error: { type: 'usage_limit_reached', plan_type: 'plus',
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
     }
-    if (label === 'BEXPIRED' && requests.length === 1)
+    // Unauthorized recovery reloads the store before it tries the issuer.
+    if (label === 'BEXPIRED' && generation[account] === 1)
       return json(res, 401, { error: { code: 'token_expired', message: 'Expired test credential' } });
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     event(res, { type: 'response.created', response: { id: 'response-' + label } });
@@ -222,7 +224,7 @@ try {
 
   await b.completed(await b.start('BEXPIRED'));
   assert.deepEqual(generation, { personal: 1, business: 2 });
-  assert.deepEqual(histories.get('BEXPIRED').map(x => x.generation), [1, 2]);
+  assert.deepEqual(histories.get('BEXPIRED').map(x => x.generation), [1, 1, 2]);
   assert.equal(histories.get('PWAIT').length, 1);
   assert(!p.terminal(waiting));
   console.log('PASS Business recovered from a 401 while Personal remained quota-paused');
@@ -241,7 +243,9 @@ try {
   // Characterize a workspace mismatch without using the returned credentials for inference.
   // This fault injection is not a claim about what the real issuer returns.
   probeMismatch = true;
-  await refresh(p).catch(() => {});
+  const reply = await refresh(p).catch(() => null);
+  assert.equal(generation.personal, 3);
+  console.log('DIAGNOSTIC account/read after simulated mismatch:', reply?.account?.planType ?? 'unavailable');
   const saved = p.saved();
   console.log('DIAGNOSTIC wrong-workspace grant persisted:', saved.access_token === jwt('business', 3),
     'stored account still Personal:', saved.account_id === 'personal');
