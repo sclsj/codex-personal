@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/personal-switch-smoke.yml"
       - ".github/scripts/personal-switch-smoke.mjs"
+      - ".github/scripts/personal-concurrent-grants.mjs"
 
 permissions:
   contents: read
@@ -42,3 +43,6 @@ jobs:
         run: |
           node --version
           node .github/scripts/personal-switch-smoke.mjs "$RUNNER_TEMP/package/bin/codex"
+      - name: Rotate isolated grants during active and quota-paused turns
+        timeout-minutes: 4
+        run: node .github/scripts/personal-concurrent-grants.mjs "$RUNNER_TEMP/package/bin/codex"
