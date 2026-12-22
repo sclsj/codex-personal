@@ -194,6 +194,10 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
         Box::pin(async move {
             let mut scoped = self.clone();
             scoped.auth_manager = manager;
+            // A global cache entry with the same generation cannot validate a
+            // different login. Never publish scoped discovery to global GUI state.
+            scoped.workspace_routing = Arc::new(Mutex::new(None));
+            scoped.workspace_routing_fetches = Arc::new(Mutex::new(HashMap::new()));
             let selected = scoped.auth_manager.auth().await
                 .and_then(|auth| auth.get_account_id())
                 .ok_or_else(|| io::Error::other("Chat workspace login is unavailable"))?;
@@ -503,6 +507,12 @@ impl AccountRequestProcessor {
                         .ok_or(WorkspaceRoutingError::MissingWorkspace)?;
                     if accounts.next().is_some() {
                         return Err(WorkspaceRoutingError::DuplicateWorkspace.into());
+                    }
+                    if self.auth_manager.has_chat_workspace()
+                        && (entry.is_deactivated || entry.is_fedramp_compliant_workspace
+                            || entry.can_access_with_session == Some(false))
+                    {
+                        return Err(WorkspaceRoutingError::MissingWorkspace.into());
                     }
                     let latest_config = load_config().await.map_err(|error| {
                         WorkspaceRoutingError::RequirementsReload(workspace_config_load_reason(

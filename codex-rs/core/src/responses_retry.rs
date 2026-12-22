@@ -73,6 +73,18 @@ pub(crate) async fn handle_response_stream_error(
     {
         return Ok(());
     }
+    if matches!(err.details(), CodexErrorDetails::RefreshTokenFailed(_))
+        && sess.services.auth_manager.has_chat_workspace()
+        && let Some(epoch) = client_session.request_workspace_epoch(&sess.services.auth_manager)
+    {
+        // The caller races this wait against Stop and steering. Only an explicit
+        // change of this tree's grant can retry, never a global account event.
+        sess.send_event(turn_context, EventMsg::Warning(WarningEvent {
+            message: "Chat paused. Sign in again and reselect this workspace, or move this chat to another workspace.".to_owned(),
+        })).await;
+        sess.services.auth_manager.wait_for_workspace_switch(epoch).await;
+        return Ok(());
+    }
     if crate::usage_limit_wait::should_wait(&err, turn_context) {
         return crate::usage_limit_wait::wait(
             &mut retry_state.usage_limit_reset_at,

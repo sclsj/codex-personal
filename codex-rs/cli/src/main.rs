@@ -651,6 +651,14 @@ struct AppServerCommand {
 #[derive(Debug, clap::Subcommand)]
 #[allow(clippy::enum_variant_names)]
 enum AppServerSubcommand {
+    /// Inspect or move one loaded root chat on the running local daemon.
+    Workspace {
+        /// Chat UUID. Omit the workspace to read its current selection.
+        thread_id: String,
+        #[arg(value_parser = ["personal", "business"])]
+        workspace: Option<String>,
+    },
+
     /// Manage the local app-server daemon.
     Daemon(AppServerDaemonCommand),
 
@@ -1531,6 +1539,37 @@ async fn dispatch_cli(
                         }
                     }
                 },
+                Some(AppServerSubcommand::Workspace { thread_id, workspace }) => {
+                    use codex_app_server_client::RemoteAppServerClient;
+                    use codex_app_server_client::RemoteAppServerConnectArgs;
+                    use codex_app_server_client::RemoteAppServerEndpoint;
+                    use codex_app_server_protocol::ClientRequest;
+                    use codex_app_server_protocol::RequestId;
+                    use codex_app_server_protocol::ThreadWorkspaceParams;
+                    use codex_app_server_protocol::ThreadWorkspaceResponse;
+
+                    let home = find_codex_home()?;
+                    let client = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
+                        endpoint: RemoteAppServerEndpoint::UnixSocket {
+                            socket_path: codex_app_server::app_server_control_socket_path(&home)?,
+                        },
+                        client_name: "codex-workspace".to_string(),
+                        client_version: env!("CARGO_PKG_VERSION").to_string(),
+                        required_human_approval: false,
+                        experimental_api: false,
+                        mcp_server_openai_form_elicitation: false,
+                        opt_out_notification_methods: Vec::new(),
+                        channel_capacity: 64,
+                    }).await?;
+                    let response: ThreadWorkspaceResponse = client.request_typed(
+                        ClientRequest::ThreadWorkspace {
+                            request_id: RequestId::Integer(1),
+                            params: ThreadWorkspaceParams { thread_id, workspace },
+                        },
+                    ).await?;
+                    println!("{}", response.workspace);
+                    client.shutdown().await?;
+                }
                 Some(AppServerSubcommand::Proxy(proxy_cli)) => {
                     let socket_path = match proxy_cli.socket_path {
                         Some(socket_path) => socket_path,
@@ -2524,6 +2563,7 @@ fn app_server_subcommand_name(subcommand: Option<&AppServerSubcommand>) -> &'sta
             AppServerDaemonSubcommand::Version => "app-server daemon version",
             AppServerDaemonSubcommand::PidUpdateLoop { .. } => "app-server daemon pid-update-loop",
         },
+        Some(AppServerSubcommand::Workspace { .. }) => "app-server workspace",
         Some(AppServerSubcommand::Proxy(_)) => "app-server proxy",
         Some(AppServerSubcommand::GenerateTs(_)) => "app-server generate-ts",
         Some(AppServerSubcommand::GenerateJsonSchema(_)) => "app-server generate-json-schema",

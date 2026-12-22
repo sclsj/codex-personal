@@ -489,3 +489,125 @@ async fn concurrent_workspace_grants_isolate_failed_refresh_and_logout() -> anyh
     assert_eq!(auth.get_token_data()?.refresh_token, "business-2");
     Ok(())
 }
+
+async fn chat_fixture(
+    server: &MockServer,
+) -> anyhow::Result<(TempDir, Arc<AuthManager>, AuthDotJson)> {
+    let (home, manager, original) = session(server).await?;
+    std::fs::write(home.path().join("chat-workspaces.json"), serde_json::to_vec(&json!({
+        "enabled": true, "default": "personal", "personal": "personal", "business": "business"
+    }))?)?;
+    for (account, plan) in [("personal", "plus"), ("business", "business")] {
+        let path = home.path().join("chat-workspaces").join(account);
+        std::fs::create_dir_all(&path)?;
+        let mut snapshot = original.clone();
+        let tokens = snapshot.tokens.as_mut().unwrap();
+        tokens.access_token = token(account, "user-1", plan);
+        tokens.id_token = parse_chatgpt_jwt_claims(&tokens.access_token)?;
+        tokens.account_id = Some(account.into());
+        tokens.login_owner_id = Some(format!("login-{account}"));
+        tokens.refresh_token = format!("{account}-0");
+        tokens.oauth_provenance = Some(AccountOAuthProvenance {
+            issuer: server.uri(),
+            client_id: "codex-client".into(),
+        });
+        create_auth_storage(path, AuthCredentialsStoreMode::File, AuthKeyringBackendKind::default())
+            .save(&snapshot)?;
+    }
+    Ok((home, Arc::new(manager), original))
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_workspace_selection_persists_and_only_moves_one_root() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+    let server = MockServer::start().await;
+    let (home, root, original) = chat_fixture(&server).await?;
+    let id = ThreadId::new();
+    let other = ThreadId::new();
+    let a = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+    let b = root.for_chat_workspace(other, None, None, false).await?.unwrap();
+    assert!(!a.select_chat_workspace(id, "personal").await?);
+    assert!(a.select_chat_workspace(other, "business").await.is_err());
+    assert!(a.select_chat_workspace(id, "../business").await.is_err());
+    assert!(a.select_chat_workspace(id, "business").await?);
+    assert_eq!(a.workspace_epoch(), 1);
+    assert_eq!(b.workspace_epoch(), 0);
+    assert_eq!(root.workspace_epoch(), 0);
+    assert_eq!(root.auth_cached().unwrap().get_current_auth_json(), Some(original));
+    assert_eq!(b.chat_workspace().as_deref(), Some("personal"));
+    let reloaded = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+    assert_eq!(reloaded.auth_cached().unwrap().get_account_id().as_deref(), Some("business"));
+    let fork_id = ThreadId::new();
+    let fork = root.for_chat_workspace(fork_id, Some(id), None, false).await?.unwrap();
+    assert_eq!(fork.chat_workspace().as_deref(), Some("business"));
+    assert!(fork.select_chat_workspace(fork_id, "personal").await?);
+    assert_eq!(a.chat_workspace().as_deref(), Some("business"));
+    std::fs::remove_file(home.path().join("chat-workspaces.json"))?;
+    assert!(root.for_chat_workspace(id, None, None, false).await.is_err());
+    assert!(root.for_chat_workspace(ThreadId::new(), None, None, false).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_workspace_refresh_rejects_mismatches_before_persistence() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+    let server = MockServer::start().await;
+    let (home, root, _) = chat_fixture(&server).await?;
+    let storage = create_auth_storage(
+        home.path().join("chat-workspaces/personal"),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    );
+    let before = storage.load()?;
+    let valid = token("personal", "user-1", "plus");
+    let wrong = token("business", "user-1", "business");
+    for response in [
+        json!({"access_token": wrong, "refresh_token":"rotated"}),
+        json!({"access_token": wrong, "id_token": wrong}),
+        json!({"access_token": valid, "id_token": wrong}),
+        json!({"access_token": token("personal", "another-user", "plus")}),
+        json!({"access_token": "malformed"}),
+        json!({"refresh_token": "rotated"}),
+    ] {
+        server.reset().await;
+        let chat = root.for_chat_workspace(ThreadId::new(), None, None, true).await?.unwrap();
+        Mock::given(method("POST")).and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1).mount(&server).await;
+        assert!(matches!(chat.refresh_token().await, Err(RefreshTokenError::Permanent(_))));
+        assert_eq!(storage.load()?, before);
+        assert_eq!(chat.auth_cached().unwrap().get_current_auth_json(), before);
+        assert_eq!(chat.workspace_epoch(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_workspace_refresh_coalesces_across_roots_and_follows_moves() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+    let server = MockServer::start().await;
+    let (_home, root, _) = chat_fixture(&server).await?;
+    let id = ThreadId::new();
+    let a = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+    let b = root.for_chat_workspace(ThreadId::new(), None, None, false).await?.unwrap();
+    rotation(&server, "personal", "plus", 1).await;
+    let (left, right) = tokio::join!(a.refresh_token(), b.refresh_token());
+    left?;
+    right?;
+    for chat in [&a, &b] {
+        assert_eq!(chat.auth_cached().unwrap().get_token_data()?.refresh_token, "personal-1");
+    }
+    a.select_chat_workspace(id, "business").await?;
+    rotation(&server, "business", "business", 1).await;
+    rotation(&server, "personal", "plus", 2).await;
+    let (left, right) = tokio::join!(a.refresh_token(), b.refresh_token());
+    left?;
+    right?;
+    assert_eq!(a.auth_cached().unwrap().get_token_data()?.refresh_token, "business-1");
+    assert_eq!(b.auth_cached().unwrap().get_token_data()?.refresh_token, "personal-2");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    Ok(())
+}

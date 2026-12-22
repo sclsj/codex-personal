@@ -3810,7 +3810,10 @@ impl AuthManager {
 
             if let Some(scope) = &self.chat_scope {
                 // Never commit a rotated token until both identity claims match.
-                scope.validate_refresh(&refresh_response)?;
+                scope.validate_refresh(&refresh_response)
+                    .map_err(|_| permanent_external_auth_error(
+                        "Refresh did not match the selected chat workspace. Sign in again.",
+                    ))?;
             }
             // An explicit override may send refresh to another authority. Retain provenance
             // only when the endpoint used by this request matches the recorded issuer.

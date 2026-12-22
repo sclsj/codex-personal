@@ -239,6 +239,13 @@ impl AuthManager {
         let manager = Arc::new(manager);
         let auth = manager.auth_cached().ok_or_else(|| denied("Missing or invalid chat workspace login"))?;
         pin.validate(&auth)?;
+        let original = self.auth_cached().ok_or_else(|| denied("Chat owner unavailable"))?.get_token_data()?;
+        let selected = auth.get_token_data()?;
+        if original.refresh_token == selected.refresh_token
+            || (original.login_owner_id.is_some() && original.login_owner_id == selected.login_owner_id)
+        {
+            return Err(denied("Sign in independently. Do not copy the daemon login."));
+        }
         if let Some(weak) = manager.workspace_routing_resolver.get() {
             let resolver = weak.upgrade().ok_or_else(|| denied("Workspace discovery unavailable"))?;
             resolver.resolve_chat(Arc::clone(&manager), None).await?;
@@ -260,9 +267,6 @@ impl AuthManager {
             return Err(denied("Select the workspace on the root chat"));
         }
         let mut gate = self.workspace_switch_permit().await;
-        if scope.pin()?.workspace == requested {
-            return Ok(false);
-        }
         let root = scope.root()?;
         let target = root.for_chat_workspace(thread, None, Some(requested), true).await?
             .ok_or_else(|| denied("Per-chat workspaces are disabled"))?;
@@ -271,6 +275,11 @@ impl AuthManager {
         let auth = target.auth_cached().ok_or_else(|| denied("Chat workspace unavailable"))?;
         next.validate(&auth)?;
         root.check_chat_owner(&next)?;
+        if scope.pin()? == next && Self::auths_equal_for_refresh(
+            self.auth_cached().as_ref(), Some(&auth),
+        ) {
+            return Ok(false);
+        }
         let mut pin = scope.pin.write().map_err(|_| denied("Chat workspace lock unavailable"))?;
         let mut cached = self.inner.write().map_err(|_| denied("Chat credential cache unavailable"))?;
         next.save(scope.assignment.as_deref())?;
