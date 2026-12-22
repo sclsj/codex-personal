@@ -8,6 +8,7 @@ on:
       - ".github/workflows/personal-switch-smoke.yml"
       - ".github/scripts/personal-switch-smoke.mjs"
       - ".github/scripts/personal-concurrent-grants.mjs"
+      - ".github/scripts/personal-chat-workspaces.mjs"
 
 permissions:
   contents: read
@@ -46,3 +47,6 @@ jobs:
       - name: Rotate isolated grants during active and quota-paused turns
         timeout-minutes: 4
         run: node .github/scripts/personal-concurrent-grants.mjs "$RUNNER_TEMP/package/bin/codex"
+      - name: Exercise per-chat workspaces, refresh and recovery in one shared daemon
+        timeout-minutes: 4
+        run: node .github/scripts/personal-chat-workspaces.mjs "$RUNNER_TEMP/package/bin/codex"

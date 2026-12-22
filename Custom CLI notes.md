@@ -31,6 +31,87 @@ run `touch ~/.codex/disable-business-fast`. Remove that file to re-enable the ru
 The override expires at 00:00 on January 1, 2027 in Shanghai. Disabling it or
 reaching that time restores your configured speed. The override never saves Fast.
 
+## Optional per-chat Personal and Business workspaces
+
+This backend feature is off by default. The desktop picker remains global and
+cannot select a chat yet. With this feature enabled, the server rejects global
+workspace changes. Use the running daemon's CLI or the RPC below. School has a
+separate home and needs no change.
+
+**Data boundary.** Moving a chat allows its existing conversation and tool
+results to be sent to the selected workspace. The chat keeps its local files,
+history and active commands. This is not a sandbox between workspaces. Use only
+with two workspaces where you are allowed to share the chat's content.
+
+### Setup when deploying
+
+Use the patched executable as `codex` below. Keep the existing daemon owner
+login in the main Codex home. Sign in twice with the same user, once for each
+workspace, in dedicated homes. Never copy or link the daemon's credential file.
+Each sign-in gets its own rotating refresh token. Do not run a second daemon
+against a grant directory.
+
+```sh
+home="${CODEX_HOME:-$HOME/.codex}"
+mkdir -p "$home/chat-workspaces/personal" "$home/chat-workspaces/business"
+chmod 700 "$home/chat-workspaces" "$home/chat-workspaces/personal" "$home/chat-workspaces/business"
+CODEX_HOME="$home/chat-workspaces/personal" codex -c 'cli_auth_credentials_store="file"' login
+CODEX_HOME="$home/chat-workspaces/business" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+Choose Plus for the first login and Business for the second. Read just the two
+workspace IDs with `jq -r '.tokens.account_id' "$home"/chat-workspaces/{personal,business}/auth.json`.
+The settings file contains IDs only. Do not put tokens in it or share the login files.
+After both logins are ready, create `$home/chat-workspaces.json` with your IDs.
+
+```json
+{
+  "enabled": true,
+  "default": "personal",
+  "personal": "PERSONAL_ACCOUNT_ID",
+  "business": "BUSINESS_ACCOUNT_ID"
+}
+```
+
+Enable `auto_resume_usage_limits` to wait at quota limits. The December speed
+rule also requires `seamless_workspace_switch` and the normal Fast capability.
+The new selection applies when a chat loads. Existing loaded chats keep the
+mode they started with. A first load without a saved assignment uses the
+default, including older chats. An explicit selection is saved per chat under
+`$home/chat-workspaces/threads/`. Child agents share the root selection.
+An ordinary fork inherits the saved workspace and can be moved independently.
+
+### Inspect or move one loaded chat
+
+```sh
+codex app-server workspace CHAT_UUID
+codex app-server workspace CHAT_UUID business
+codex app-server workspace CHAT_UUID personal
+```
+
+Use the UUID of a loaded root chat. The command connects to the current
+home's control socket and never starts or restarts the daemon. The original
+quota-paused turn retries on a successful move without a new user message.
+A running request can finish on the original workspace. Future model requests
+use the new one. A rejected move keeps the prior assignment. A stopped turn
+stays stopped.
+
+Clients can use `thread/start` with `config: { "chat_workspace": "business" }`.
+Use `thread/workspace` with `{"threadId":"CHAT_UUID"}` to read the selection,
+or add `"workspace":"personal"` or `"workspace":"business"` to change it.
+The response contains `workspace` and `changed`. The API never returns tokens.
+
+If a grant is rejected, repeat the login for that dedicated home, then reselect
+it for the affected chat. You can also move the paused chat to its other valid
+workspace. The identity checks require readable ChatGPT user and workspace
+claims matching the owner and the saved workspace. A failed check prevents
+persistence of a mismatched refresh response. These checks supplement the
+server's authorization and do not authenticate JWT signatures themselves.
+
+To stop assigning new chats, set `enabled` to `false`. Previously assigned
+chats refuse to reload through the global login while disabled. Re-enable the
+feature to recover them. No saved credentials or history are deleted.
+
 ## Code Mode output budgets
 
 Set a shared budget near the top of `config.toml`, before any section headers.

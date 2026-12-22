@@ -1,0 +1,312 @@
+// One packaged daemon, one shared history, independent synthetic workspace grants.
+// All traffic stays on the runner. Each turn is checked at the model endpoint.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import net from 'node:net';
+import { isAbsolute, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const binary = process.argv[2];
+assert(binary && isAbsolute(binary));
+const home = mkdtempSync('/tmp/cw-');
+const dir = join(home, 'chat-workspaces');
+const socketPath = join(home, 'app-server-control', 'app-server-control.sock');
+const accounts = ['personal', 'business'];
+const plan = a => a === 'personal' ? 'plus' : 'business';
+const generation = { personal: 0, business: 0 };
+const expiry = Math.floor(Date.now() / 1000) + 86400;
+const token = (a, n, user = 'fixture-user') => [
+  { alg: 'none', typ: 'JWT' },
+  { email: 'local@example.invalid', exp: expiry, jti: a + '-' + n, 'https://api.openai.com/auth': {
+    chatgpt_user_id: user, chatgpt_account_id: a, chatgpt_plan_type: plan(a),
+  } },
+].map(v => Buffer.from(JSON.stringify(v)).toString('base64url')).join('.') + '.c2ln';
+function login(path, a, n, user) {
+  mkdirSync(path, { recursive: true });
+  const jwt = token(a, n, user);
+  writeFileSync(join(path, 'auth.json'), JSON.stringify({
+    auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
+    tokens: { account_id: a, access_token: jwt, id_token: jwt,
+      login_owner_id: a + '-login-' + n, refresh_token: a + '-' + n },
+  }));
+}
+login(home, 'personal', 'owner');
+const globalLogin = readFileSync(join(home, 'auth.json'), 'utf8');
+for (const a of accounts) login(join(dir, a), a, 0);
+const settings = join(home, 'chat-workspaces.json');
+const setup = { enabled: true, default: 'personal', personal: 'personal', business: 'business' };
+const saveSetup = enabled => writeFileSync(settings, JSON.stringify({ ...setup, enabled }));
+saveSetup(true);
+
+const history = new Map();
+let fail, held, rejectBusiness = false, badRefresh = false;
+const send = (res, status, body) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+};
+function event(res, value) {
+  res.write('event: ' + value.type + '\ndata: ' + JSON.stringify(value) + '\n\n');
+}
+function finish(res, id) {
+  event(res, { type: 'response.output_item.done', item: {
+    type: 'message', id: 'msg-' + id, role: 'assistant',
+    content: [{ type: 'output_text', text: 'Done ' + id }],
+  } });
+  event(res, { type: 'response.completed', response: {
+    id, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+  } });
+  res.end();
+}
+const backend = createServer(async (req, res) => {
+  try {
+    const path = req.url.split('?')[0];
+    const a = req.headers['chatgpt-account-id'];
+    if (path.endsWith('/wham/accounts/check')) {
+      return send(res, 200, { accounts: accounts.filter(id => !rejectBusiness || id !== 'business').map(id => ({
+        id, structure: id === 'personal' ? 'personal' : 'workspace', plan_type: plan(id),
+        workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT',
+        can_access_with_session: true,
+      })) });
+    }
+    if (path.endsWith('/wham/settings/user') || path.endsWith('/wham/config/bundle')) return send(res, 200, {});
+    if (path.endsWith('/ps/plugins/installed')) return send(res, 200, { plugins: [] });
+    if (path.endsWith('/models')) return send(res, 200, { models: [] });
+    assert(!path.endsWith('switch-workspace-token'), 'global exchange called');
+    if (path !== '/oauth/token' && path !== '/v1/responses') return send(res, 404, {});
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (path === '/oauth/token') {
+      const target = accounts.find(id => body.refresh_token === id + '-' + generation[id]);
+      assert(target, 'rotated or global grant reused');
+      if (badRefresh) {
+        assert.equal(target, 'personal');
+        return send(res, 200, { access_token: token('business', 'incorrect'), refresh_token: 'bad-refresh' });
+      }
+      const next = ++generation[target];
+      return send(res, 200, { access_token: token(target, next), refresh_token: target + '-' + next });
+    }
+    const label = [...JSON.stringify(body.input).matchAll(/PIN_TEST_([A-Z]+)/g)].at(-1)?.[1];
+    assert(label, 'unexpected inference');
+    assert(accounts.includes(a));
+    const attempts = history.get(label) ?? [];
+    if (attempts.length && label !== 'SHELL') assert.deepEqual(body.input, attempts[0].input, 'original model context changed');
+    attempts.push({ account: a, input: body.input });
+    history.set(label, attempts);
+    console.log(label, attempts.length, a);
+    assert.equal(req.headers.authorization, 'Bearer ' + token(a, generation[a]), 'unexpected credential');
+    if (['WAIT', 'MOVE', 'STOP'].includes(label) && attempts.length === 1) {
+      res.setHeader('x-codex-active-limit', 'codex');
+      return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
+        resets_at: Math.floor(Date.now() / 1000) + 18000 } });
+    }
+    if ((label === 'ROTATE' && generation.business === 0) || (label === 'MISMATCH' && a === 'personal'))
+      return send(res, 401, { error: { code: 'token_expired', message: 'expired fixture' } });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    event(res, { type: 'response.created', response: { id: label } });
+    if (label === 'SHELL' && attempts.length === 1) {
+      event(res, { type: 'response.output_item.done', item: {
+        type: 'function_call', call_id: 'shell-call', name: 'exec_command',
+        arguments: JSON.stringify({ workdir: home, shell: '/bin/sh', login: false, yield_time_ms: 60000,
+          cmd: 'echo $$ > started; i=0; while [ ! -e release ]; do i=$((i+1)); [ $i -lt 450 ] || exit 1; sleep 0.1; done; echo survived-$$' }),
+      } });
+      event(res, { type: 'response.completed', response: { id: 'shell-before-switch' } });
+      res.end();
+      return;
+    }
+    if (label === 'LIVE') {
+      assert(!held, 'restarted an in-flight request');
+      held = res;
+      return;
+    }
+    finish(res, label);
+  } catch (error) {
+    fail = error;
+    if (!res.headersSent) send(res, 500, {});
+    else res.end();
+  }
+});
+await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+const base = 'http://127.0.0.1:' + backend.address().port;
+writeFileSync(join(home, 'config.toml'), [
+  'model = "mock-model"', 'model_provider = "fixture"', 'approval_policy = "never"',
+  'sandbox_mode = "workspace-write"', 'cli_auth_credentials_store = "file"',
+  'chatgpt_base_url = "' + base + '/backend-api"', 'suppress_unstable_features_warning = true',
+  '[features]', 'seamless_workspace_switch = true', 'auto_resume_usage_limits = true',
+  'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
+  '[analytics]', 'enabled = false', '[model_providers.fixture]', 'name = "Fixture"',
+  'base_url = "' + base + '/v1"', 'wire_api = "responses"', 'requires_openai_auth = true',
+  'supports_websockets = false', 'request_max_retries = 0', 'stream_max_retries = 0',
+].join('\n'));
+const env = { HOME: home, CODEX_HOME: home, PATH: process.env.PATH, TMPDIR: '/tmp',
+  SHELL: '/bin/sh', RUST_LOG: 'warn', NO_COLOR: '1', CODEX_REFRESH_TOKEN_URL_OVERRIDE: base + '/oauth/token' };
+let child, ws, diagnostics = '', sequence = 0;
+const messages = [];
+const relay = net.createServer(client => {
+  const upstream = net.connect(socketPath);
+  client.on('error', () => upstream.destroy());
+  upstream.on('error', () => client.destroy());
+  client.pipe(upstream).pipe(client);
+});
+await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+async function until(fn, label) {
+  for (let n = 0; n < 1000; n++) {
+    if (fail) throw fail;
+    if (child?.exitCode != null) throw new Error('daemon exited');
+    const value = fn();
+    if (value) return value;
+    await sleep(20);
+  }
+  throw new Error('Timed out waiting for ' + label);
+}
+async function call(method, params) {
+  const id = ++sequence;
+  ws.send(JSON.stringify({ method, id, params }));
+  const reply = await until(() => messages.find(m => m.id === id && !m.method), method);
+  if (reply.error) throw new Error(method + ' ' + reply.error.message);
+  return reply.result;
+}
+async function boot() {
+  child = spawn(binary, ['app-server', '--listen', 'unix://'], { cwd: home, env, stdio: ['ignore', 'ignore', 'pipe'] });
+  child.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-3500); });
+  await until(() => existsSync(socketPath), 'control socket');
+  ws = new WebSocket('ws://127.0.0.1:' + relay.address().port + '/rpc');
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.method === 'turn/completed') console.log(m.params.turn.status, m.params.turn.error ?? '');
+    messages.push(m);
+  };
+  ws.onerror = () => { fail = new Error('RPC connection failed'); };
+  await until(() => ws.readyState === WebSocket.OPEN, 'control connection');
+  await call('initialize', { clientInfo: { name: 'fixture-desktop', version: '1.0' }, capabilities: { experimentalApi: true } });
+  ws.send(JSON.stringify({ method: 'initialized' }));
+}
+async function stop() {
+  ws?.close();
+  if (child && child.exitCode === null && !child.signalCode) {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    await exited;
+  }
+  rmSync(socketPath, { force: true });
+}
+async function create(workspace) {
+  const result = await call('thread/start', { cwd: home, model: 'mock-model',
+    environments: [{ environmentId: 'local', cwd: home }], config: workspace ? { chat_workspace: workspace } : {} });
+  return result.thread.id;
+}
+const select = (threadId, workspace) => call('thread/workspace', { threadId, workspace });
+const cli = async (...args) => (await promisify(execFile)(binary, ['app-server', 'workspace', ...args],
+  { cwd: home, env, timeout: 20000 })).stdout.trim();
+async function turn(threadId, label) {
+  const { turn } = await call('turn/start', { threadId, input: [{ type: 'text', text: 'PIN_TEST_' + label }] });
+  return { threadId, turnId: turn.id };
+}
+const paused = (t, text = 'automatically resume this turn') => until(() => messages.some(m =>
+  m.method === 'warning' && m.params.threadId === t.threadId && m.params.message.includes(text)), text);
+async function done(t, status = 'completed') {
+  const m = await until(() => messages.find(m => m.method === 'turn/completed' &&
+    m.params.threadId === t.threadId && m.params.turn.id === t.turnId), 'original turn completion');
+  assert.equal(m.params.turn.status, status);
+}
+const route = label => history.get(label).map(r => r.account);
+try {
+  await boot();
+  const p = await create();
+  const b = await create('business');
+  const move = await create('personal');
+  const wait = await turn(p, 'WAIT');
+  await paused(wait);
+  const moving = await turn(move, 'MOVE');
+  await paused(moving);
+  const live = await turn(b, 'LIVE');
+  await until(() => held, 'live Business stream');
+  assert.deepEqual(await select(p), { workspace: 'personal', changed: false });
+  assert.equal(await cli(b), 'business');
+  rejectBusiness = true;
+  await assert.rejects(select(move, 'business'), /workspace/i);
+  rejectBusiness = false;
+  login(join(dir, 'business'), 'business', 0, 'wrong-user');
+  await assert.rejects(select(move, 'business'), /workspace/i);
+  login(join(dir, 'business'), 'business', 0);
+  assert.equal((await select(move)).workspace, 'personal');
+  assert.deepEqual(route('MOVE'), ['personal']);
+  assert.equal(await cli(move, 'business'), 'business');
+  await done(moving);
+  assert.deepEqual(route('MOVE'), ['personal', 'business']);
+  assert.deepEqual(route('WAIT'), ['personal']);
+  assert(!held.destroyed);
+  finish(held, 'LIVE');
+  await done(live);
+  assert.deepEqual(route('LIVE'), ['business']);
+  console.log('PASS two independent waits, failed moves, CLI selection and an uninterrupted stream');
+
+  const shell = await turn(await create(), 'SHELL');
+  const pid = await until(() => existsSync(join(home, 'started')) &&
+    readFileSync(join(home, 'started'), 'utf8').trim(), 'running shell');
+  await select(shell.threadId, 'business');
+  writeFileSync(join(home, 'release'), '');
+  await done(shell);
+  assert.deepEqual(route('SHELL'), ['personal', 'business']);
+  assert(JSON.stringify(history.get('SHELL')[1].input).includes('survived-' + pid));
+  console.log('PASS original shell PID and output survived a move in its own chat');
+
+  const stopped = await turn(await create(), 'STOP');
+  await paused(stopped);
+  await call('turn/interrupt', stopped);
+  await done(stopped, 'interrupted');
+  await select(stopped.threadId, 'business');
+  await done(await turn(b, 'ROTATE'));
+  assert.equal(generation.business, 1);
+  assert.deepEqual(route('STOP'), ['personal']);
+  assert.deepEqual(route('WAIT'), ['personal']);
+  await call('turn/retryUsageLimit', wait);
+  await done(wait);
+  assert.deepEqual(route('WAIT'), ['personal', 'personal']);
+  console.log('PASS workspace-only refresh, manual Stop, and original Personal wait');
+
+  const before = readFileSync(join(dir, 'personal/auth.json'), 'utf8');
+  badRefresh = true;
+  const bad = await turn(await create(), 'MISMATCH');
+  await paused(bad, 'Chat paused');
+  assert.equal(readFileSync(join(dir, 'personal/auth.json'), 'utf8'), before);
+  await done(await turn(b, 'HEALTHY'));
+  await select(bad.threadId, 'business');
+  await done(bad);
+  assert.equal(route('MISMATCH').at(-1), 'business');
+  assert.equal(generation.personal, 0);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
+  console.log('PASS wrong-workspace rotation rejected before persistence, unaffected Business, explicit recovery');
+
+  const fork = await call('thread/fork', { threadId: move, cwd: home, excludeTurns: true });
+  assert.equal((await select(fork.thread.id)).workspace, 'business');
+  await select(fork.thread.id, 'personal');
+  assert.equal((await select(move)).workspace, 'business');
+  await stop();
+  await boot();
+  await call('thread/resume', { threadId: move, excludeTurns: true });
+  assert.equal((await select(move)).workspace, 'business');
+  await done(await turn(move, 'RESTORED'));
+  assert.deepEqual(route('RESTORED'), ['business']);
+  console.log('PASS independent fork and durable assignment after daemon restart');
+  await stop();
+  saveSetup(false);
+  await boot();
+  await assert.rejects(call('thread/resume', { threadId: move, excludeTurns: true }), /disabled|workspace/i);
+  await assert.rejects(create('business'), /disabled|workspace/i);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
+  console.log('PASS disabled feature rejects explicit or previously pinned routing');
+  if (fail) throw fail;
+} catch (error) {
+  console.error(diagnostics);
+  throw error;
+} finally {
+  await stop();
+  relay.close();
+  backend.closeAllConnections();
+  backend.close();
+  rmSync(home, { recursive: true, force: true });
+}
