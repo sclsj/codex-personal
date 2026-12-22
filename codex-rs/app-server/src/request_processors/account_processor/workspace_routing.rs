@@ -186,6 +186,27 @@ fn workspace_config_load_reason(error: &io::Error) -> String {
 }
 
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
+    fn resolve_chat(
+        &self,
+        manager: Arc<codex_login::AuthManager>,
+        request: Option<WorkspaceRoutingRequest>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Option<WorkspaceRouting>>> + Send + '_>> {
+        Box::pin(async move {
+            let mut scoped = self.clone();
+            scoped.auth_manager = manager;
+            let selected = scoped.auth_manager.auth().await
+                .and_then(|auth| auth.get_account_id())
+                .ok_or_else(|| io::Error::other("Chat workspace login is unavailable"))?;
+            let account = scoped.read_account(request.as_ref()).await.map_err(io::Error::other)?;
+            if request.is_none() && account.workspace_routing.as_ref()
+                .is_none_or(|r| r.chatgpt_account_id != selected)
+            {
+                return Err(io::Error::other("Chat workspace membership validation failed"));
+            }
+            Ok(account.workspace_routing)
+        })
+    }
+
     fn resolve(
         &self,
         request: WorkspaceRoutingRequest,
@@ -410,10 +431,11 @@ impl AccountRequestProcessor {
                 let routing = if let Some(cached) = cached {
                     cached
                 } else {
-                    let runtime = self
-                        .thread_manager
-                        .runtime_auth_for_config(&config)
-                        .map_err(|_| WorkspaceRoutingError::DiscoveryFailed)?;
+                    let runtime = if self.auth_manager.has_chat_workspace() {
+                        self.thread_manager.runtime_auth_for_workspace(&config, &self.auth_manager)
+                    } else {
+                        self.thread_manager.runtime_auth_for_config(&config)
+                    }.map_err(|_| WorkspaceRoutingError::DiscoveryFailed)?;
                     let mut recovery = self.auth_manager.unauthorized_recovery();
                     let mut discovery_auth = auth.clone();
                     let mut discovery_generation = auth_state.generation;

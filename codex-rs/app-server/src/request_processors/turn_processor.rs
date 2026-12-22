@@ -335,6 +335,19 @@ impl TurnRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn thread_workspace(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: codex_app_server_protocol::ThreadWorkspaceParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
+        self.ensure_direct_input_allowed(request_id, thread.as_ref()).await?;
+        let (workspace, changed) = self.thread_manager
+            .select_chat_workspace(thread_id, params.workspace.as_deref()).await
+            .map_err(|err| invalid_request(err.to_string()))?;
+        Ok(Some(codex_app_server_protocol::ThreadWorkspaceResponse { workspace, changed }.into()))
+    }
+
     pub(crate) async fn retry_usage_limit(
         &self,
         request_id: &ConnectionRequestId,

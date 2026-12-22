@@ -145,6 +145,13 @@ impl AccountRequestProcessor {
         {
             return self.account_session_switch_response(&params).await;
         }
+        if self.auth_manager.chat_workspaces_enabled().await
+            .map_err(|error| invalid_request(error.to_string()))?
+        {
+            return Err(invalid_request(
+                "Per-chat workspaces are enabled. Use thread/workspace to move one chat.",
+            ));
+        }
         let auth = self
             .auth_manager
             .auth_cached()

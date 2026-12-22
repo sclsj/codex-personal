@@ -1,3 +1,4 @@
+mod chat_workspaces;
 mod workspace_routing;
 mod workspace_switching;
 pub use workspace_switching::WorkspaceLogin;
@@ -2242,6 +2243,7 @@ pub struct AuthManager {
     // Request setup must never observe a provisional workspace during validation or rollback.
     // A recorded pair links only the old and final owner generations of the last
     // validated switch or restoration. Do not retain AuthOwner here (an Arc cycle).
+    chat_scope: Option<chat_workspaces::ChatScope>,
     workspace_gate: Arc<tokio::sync::RwLock<Option<(u64, u64)>>>,
     workspace_commits: watch::Sender<u64>,
     enable_codex_api_key_env: bool,
@@ -2411,6 +2413,7 @@ impl AuthManager {
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
+            chat_scope: None,
             workspace_gate: Arc::default(),
             workspace_commits: watch::channel(0).0,
             enable_codex_api_key_env,
@@ -2493,6 +2496,7 @@ impl AuthManager {
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
+            chat_scope: None,
             workspace_gate: Arc::default(),
             workspace_commits: watch::channel(0).0,
             enable_codex_api_key_env: false,
@@ -2532,6 +2536,7 @@ impl AuthManager {
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
+            chat_scope: None,
             workspace_gate: Arc::default(),
             workspace_commits: watch::channel(0).0,
             enable_codex_api_key_env: false,
@@ -2571,6 +2576,7 @@ impl AuthManager {
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
+            chat_scope: None,
             workspace_gate: Arc::default(),
             workspace_commits: watch::channel(0).0,
             enable_codex_api_key_env: false,
@@ -2617,6 +2623,7 @@ impl AuthManager {
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
+            chat_scope: None,
             workspace_gate: Arc::default(),
             workspace_commits: watch::channel(0).0,
             enable_codex_api_key_env: false,
@@ -2645,10 +2652,11 @@ impl AuthManager {
 
     /// Current cached auth (clone) without attempting a refresh.
     pub fn auth_cached(&self) -> Option<CodexAuth> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|cached| cached.auth.clone())
+        let auth = self.inner.read().ok()?.auth.clone()?;
+        if let Some(scope) = &self.chat_scope {
+            scope.validate(&auth).ok()?;
+        }
+        Some(auth)
     }
 
     /// Current revisions if the selected credential still belongs to this manager's source.
@@ -2874,7 +2882,7 @@ impl AuthManager {
     }
 
     async fn read_persisted_account_tokens(&self) -> std::io::Result<Option<TokenData>> {
-        let home = self.codex_home.clone();
+        let home = self.chat_credential_home()?;
         let mode = self.auth_credentials_store_mode;
         let backend = self.keyring_backend_kind;
         let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
@@ -3144,8 +3152,9 @@ impl AuthManager {
             .clone();
         let allowed_login_methods = self.allowed_login_methods();
         let effective_chatgpt_workspaces = self.effective_chatgpt_workspaces();
+        let home = self.chat_credential_home()?;
         let auth = load_auth(
-            &self.codex_home,
+            &home,
             self.enable_codex_api_key_env,
             self.auth_credentials_store_mode,
             Some(&allowed_login_methods),
@@ -3158,6 +3167,9 @@ impl AuthManager {
             allowed_auth_modes.as_deref(),
         )
         .await?;
+        if let Some(scope) = &self.chat_scope {
+            scope.validate(auth.as_ref().ok_or_else(|| std::io::Error::other("Chat login missing"))?)?;
+        }
         Ok(auth.filter(|auth| {
             validate_auth_restrictions(
                 Some(&allowed_login_methods),
@@ -3341,7 +3353,7 @@ impl AuthManager {
     /// Returns policy only; independent credential managers own their own state and lifecycle.
     pub fn runtime_config(&self) -> AuthRuntimeConfig {
         AuthRuntimeConfig {
-            codex_home: self.codex_home.clone(),
+            codex_home: self.chat_credential_home().unwrap_or_else(|_| self.codex_home.clone()),
             auth_route_config: self.auth_route_config.clone(),
         }
     }
@@ -3562,6 +3574,19 @@ impl AuthManager {
     ) -> Result<(), RefreshTokenError> {
         tracing::info!("Refreshing token");
 
+        // Re-read after acquiring the shared grant lock. A different chat may
+        // have completed rotation while this one was waiting for the issuer.
+        let _rotation = if let Some(scope) = &self.chat_scope {
+            let guard = scope.rotation().await?;
+            let account = self.auth_cached().and_then(|auth| auth.get_account_id());
+            match self.reload_if_account_id_matches(account.as_deref()).await? {
+                ReloadOutcome::ReloadedChanged => return Ok(()),
+                ReloadOutcome::Skipped => return Err(std::io::Error::other("Chat grant changed").into()),
+                ReloadOutcome::ReloadedNoChange => Some(guard),
+            }
+        } else {
+            None
+        };
         let attempted_auth = self.auth_cached();
         if let Some(error) = attempted_auth
             .as_ref()
@@ -3783,6 +3808,10 @@ impl AuthManager {
             )
             .await?;
 
+            if let Some(scope) = &self.chat_scope {
+                // Never commit a rotated token until both identity claims match.
+                scope.validate_refresh(&refresh_response)?;
+            }
             // An explicit override may send refresh to another authority. Retain provenance
             // only when the endpoint used by this request matches the recorded issuer.
             let provenance = tokens.oauth_provenance.clone().filter(|provenance| {

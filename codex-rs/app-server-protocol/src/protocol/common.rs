@@ -1134,6 +1134,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnInterruptResponse,
     },
+    ThreadWorkspace => "thread/workspace" {
+        params: v2::ThreadWorkspaceParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadWorkspaceResponse,
+    },
     TurnRetryUsageLimit => "turn/retryUsageLimit" {
         params: v2::TurnRetryUsageLimitParams,
         serialization: thread_id(params.thread_id),

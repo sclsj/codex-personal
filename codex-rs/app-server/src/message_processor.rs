@@ -1791,6 +1791,9 @@ impl MessageProcessor {
                     .turn_interrupt(&request_id, params)
                     .await
             }
+            ClientRequest::ThreadWorkspace { params, .. } => {
+                self.turn_processor.thread_workspace(&request_id, params).await
+            }
             ClientRequest::TurnRetryUsageLimit { params, .. } => {
                 self.turn_processor
                     .retry_usage_limit(&request_id, params)

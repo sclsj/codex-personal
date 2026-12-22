@@ -1468,6 +1468,10 @@ impl ThreadRequestProcessor {
         request_trace: Option<W3cTraceContext>,
         initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     ) -> Result<(), JSONRPCErrorError> {
+        let mut config_overrides = config_overrides;
+        let workspace = config_overrides.as_mut().and_then(|config| config.remove("chat_workspace"))
+            .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| invalid_request("Expected a chat workspace name")))
+            .transpose()?;
         let thread_start_started_at = std::time::Instant::now();
         let requested_cwd = typesafe_overrides.cwd.clone();
         let mut config = config_manager
@@ -1596,6 +1600,9 @@ impl ThreadRequestProcessor {
                 .then_some(ThreadHistoryMode::Paginated)
         });
         let mut thread_extension_init = ExtensionDataInit::new();
+        if let Some(workspace) = workspace {
+            thread_extension_init.insert(codex_core::ChatWorkspaceSelection(workspace));
+        }
         if !selected_capability_roots.is_empty() {
             thread_extension_init.insert(selected_capability_roots);
         }

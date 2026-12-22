@@ -628,7 +628,53 @@ pub fn local_agent_graph_store_from_state_db(
     })
 }
 
+/// Explicit initial selection from the creating client, never project config.
+pub struct ChatWorkspaceSelection(pub String);
+
 impl ThreadManager {
+    pub async fn select_chat_workspace(
+        &self,
+        thread_id: ThreadId,
+        workspace: Option<&str>,
+    ) -> CodexResult<(String, bool)> {
+        let thread = self.get_thread(thread_id).await?;
+        let manager = &thread.session.services.auth_manager;
+        let changed = match workspace {
+            Some(name) => manager.select_chat_workspace(thread_id, name).await
+                .map_err(|e| CodexErr::InvalidRequest(e.to_string()))?,
+            None => false,
+        };
+        if changed {
+            let threads = self.state.threads.read().await;
+            for loaded in threads.values() {
+                if Arc::ptr_eq(manager, &loaded.session.services.auth_manager) {
+                    loaded.session.request_mcp_runtime_refresh(McpRefreshReason::AccountWorkspaceSwitched);
+                }
+            }
+        }
+        let selected = manager.chat_workspace().ok_or_else(|| {
+            CodexErr::InvalidRequest("Per-chat workspaces are disabled for this chat".to_owned())
+        })?;
+        Ok((selected, changed))
+    }
+
+    pub fn runtime_auth_for_workspace(
+        &self,
+        config: &Config,
+        manager: &Arc<AuthManager>,
+    ) -> std::io::Result<Option<(Arc<RuntimeAuthManager>, codex_features::RuntimeAuthMode)>> {
+        if config.features.enabled(codex_features::Feature::RuntimeAgentInstances) {
+            codex_model_provider::validate_runtime_destination(Some(&config.chatgpt_base_url))
+                .map_err(std::io::Error::other)?;
+        }
+        if !codex_runtime_agent_instance::is_openai_api_url(&config.chatgpt_base_url) {
+            return Ok(None);
+        }
+        Ok(crate::runtime_auth::build_runtime_auth_manager(
+            config, Arc::clone(manager), &self.state.installation_id,
+        ).map(|runtime| (runtime, config.runtime_auth_mode)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &Config,
@@ -2666,6 +2712,44 @@ impl ThreadManagerState {
                 }) => Some(*parent_thread_id),
                 _ => None,
             });
+        // The root owns this selection. Children use the same manager so a
+        // workspace move reaches their quota waits without touching siblings
+        // in other trees. A user fork gets a fresh, independently movable copy.
+        let selection = thread_extension_init.remove::<ChatWorkspaceSelection>();
+        let mut auth_manager = auth_manager;
+        let mut inherited_runtime_auth = inherited_runtime_auth;
+        if Arc::ptr_eq(&auth_manager, &self.auth_manager) {
+            if let Some(parent) = parent_thread_id
+                && let Some(parent) = self.threads.read().await.get(&parent)
+                && parent.session.services.auth_manager.has_chat_workspace()
+            {
+                auth_manager = Arc::clone(&parent.session.services.auth_manager);
+                inherited_runtime_auth = Some(Arc::clone(&parent.session.services.runtime_auth));
+            } else if !session_source.is_internal() || selection.is_some() {
+                let id = match &initial_history {
+                    InitialHistory::Resumed(history) => history.conversation_id,
+                    _ => *reserved_thread_id.get_or_insert_with(|| agent_control.runtime().generate_thread_id()),
+                };
+                let inherit = match &initial_history {
+                    InitialHistory::Forked(_) => forked_from_thread_id,
+                    _ => parent_thread_id,
+                };
+                if let Some(scoped) = Box::pin(self.auth_manager.for_chat_workspace(
+                    id,
+                    inherit,
+                    selection.as_ref().map(|s| s.0.as_str()),
+                    config.ephemeral,
+                )).await.map_err(|e| CodexErr::InvalidRequest(e.to_string()))? {
+                    if !codex_model_provider::provider_uses_first_party_auth_path(&config.model_provider) {
+                        return Err(CodexErr::InvalidRequest(
+                            "Per-chat workspaces require a ChatGPT-authenticated model provider".to_owned()
+                        ));
+                    }
+                    auth_manager = scoped;
+                    inherited_runtime_auth = None;
+                }
+            }
+        }
         // Both resume entry points must restore identities before children can be loaded lazily.
         if let InitialHistory::Resumed(resumed) = &initial_history
             && initial_history.get_multi_agent_version() == Some(MultiAgentVersion::V2)

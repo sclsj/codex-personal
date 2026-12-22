@@ -48,6 +48,14 @@ pub struct WorkspaceRoutingRequest {
 /// can be established; a cache miss is not evidence of an independent destination.
 /// Implementations must reject failed discovery and changes to the selected account.
 pub trait WorkspaceRoutingResolver: Send + Sync {
+    fn resolve_chat(
+        &self,
+        _manager: Arc<AuthManager>,
+        _request: Option<WorkspaceRoutingRequest>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Option<WorkspaceRouting>>> + Send + '_>> {
+        Box::pin(async { Err(io::Error::other("Per-chat workspace routing unavailable")) })
+    }
+
     fn resolve(
         &self,
         request: WorkspaceRoutingRequest,
@@ -62,7 +70,7 @@ impl AuthManager {
 
     /// CLI callers without a discovery owner retain their existing routing behavior.
     pub async fn workspace_routing(
-        &self,
+        self: &Arc<Self>,
         auth: &CodexAuth,
         request: WorkspaceRoutingRequest,
     ) -> io::Result<Option<WorkspaceRouting>> {
@@ -74,7 +82,11 @@ impl AuthManager {
         let resolver = resolver
             .upgrade()
             .ok_or_else(|| io::Error::other("workspace routing owner is unavailable"))?;
-        let routing = resolver.resolve(request).await?;
+        let routing = if self.has_chat_workspace() {
+            resolver.resolve_chat(Arc::clone(self), Some(request)).await?
+        } else {
+            resolver.resolve(request).await?
+        };
         // Discovery may recover expired credentials for the same owner. Model
         // client setup rebuilds routing and credentials after that revision change.
         if auth_changes.borrow().owner_generation != owner_generation
