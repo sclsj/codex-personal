@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/personal-chat-workspaces.yml"
       - ".github/scripts/personal-chat-workspaces.mjs"
+      - "scripts/personal-chat-trial.py"
       - "codex-rs/login/src/auth/manager/chat_workspaces.rs"
       - "codex-rs/core/src/thread_manager.rs"
       - "codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs"

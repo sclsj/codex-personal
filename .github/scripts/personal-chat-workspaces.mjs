@@ -8,6 +8,7 @@ import net from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 
 const binary = process.argv[2];
 const verifyFast = process.argv.includes('--business-fast');
@@ -57,6 +58,11 @@ const saveSetup = enabled => writeFileSync(settings, JSON.stringify({ ...setup, 
 saveSetup(true);
 
 const history = new Map();
+const usageReads = [];
+const usage = {
+  personal: [1, 94], business: [49, 9], studio: [0, 2, 'wrong-user'],
+  office: [3, 100], east: [18, 21], west: [0, 1, 'blocked'],
+};
 let fail, held, rejectBusiness, badRefresh = false;
 const send = (res, status, body) => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -79,6 +85,27 @@ const backend = createServer(async (req, res) => {
   try {
     const path = req.url.split('?')[0];
     const a = accounts.find(name => req.headers.authorization === 'Bearer ' + token(name, generation[name]));
+    if (path.endsWith('/wham/usage') || path.endsWith('/api/codex/usage')) {
+      if (!a) return send(res, 401, {});
+      assert.equal(req.method, 'GET');
+      assert.equal(req.headers['chatgpt-account-id'], accountId(a));
+      assert.equal(req.headers['x-openai-codex-luna-reserve'], undefined);
+      usageReads.push(a);
+      const [primary, secondary, fault] = usage[a];
+      if (fault === 'unavailable') return send(res, 503, {});
+      const window = (used_percent, limit_window_seconds) => ({
+        used_percent, limit_window_seconds, reset_after_seconds: 3600, reset_at: expiry,
+      });
+      return send(res, 200, {
+        user_id: fault === 'wrong-user' ? 'different' : extra[a]?.user ?? 'fixture-user',
+        account_id: fault === 'wrong-account' ? 'other' : accountId(a),
+        plan_type: plan(a),
+        rate_limit: {
+          allowed: fault !== 'blocked', limit_reached: fault === 'reached',
+          primary_window: window(primary, 18000), secondary_window: window(secondary, 604800),
+        },
+      });
+    }
     if (path.endsWith('/wham/accounts/check')) {
       const memberships = extra[a] ? [accountId(a)] : ['personal', 'business'];
       return send(res, 200, { accounts: memberships.filter(id => rejectBusiness !== 'missing' || id !== 'business').map(id => ({
@@ -397,6 +424,42 @@ try {
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
   console.log('PASS wrong-workspace rotation rejected before persistence, unaffected Business, explicit recovery');
 
+  badRefresh = false;
+  assert.equal(usageReads.length, 0, 'selection is off by default');
+  const automatic = JSON.parse(await appServer('workspaces', '--auto-select', '--setup', ...names));
+  assert.deepEqual(automatic.auto_select, accounts);
+  setup.auto_select = accounts;
+  saveSetup(true);
+  const chosen = await create();
+  assert.equal(await cli(chosen), 'east');
+  assert.deepEqual([...usageReads].sort(), [...accounts].sort());
+  await done(await turn(chosen, 'AUTOMATIC'));
+  assert.deepEqual(route('AUTOMATIC'), ['east']);
+  const explicit = await create('personal');
+  assert.equal(await cli(explicit), 'personal');
+  assert.equal(usageReads.length, accounts.length);
+  console.log('PASS lower peak usage wins, rejected and exhausted profiles skipped, explicit choice bypasses usage');
+
+  usage.personal = [1, 1];
+  usage.office = [4, 30];
+  usage.business = [3, 30];
+  usage.east = [30, 3];
+  usage.west = [0, 0, 'wrong-account'];
+  setup.auto_select = ['office', 'east', 'business', 'west'];
+  saveSetup(true);
+  usageReads.length = 0;
+  const tied = await create();
+  assert.equal(await cli(tied), 'east');
+  assert.deepEqual([...usageReads].sort(), [...setup.auto_select].sort());
+  assert.equal(await cli(chosen), 'east');
+  usage.east = [0, 0, 'unavailable'];
+  usage.business = [0, 0, 'reached'];
+  usage.office = [100, 0];
+  await assert.rejects(create(), /verified available quota/i);
+  assert.equal((await select(tied)).workspace, 'east');
+  console.log('PASS allowlist, second window, deterministic order and no fallback when all candidates fail');
+  usageReads.length = 0;
+
   const fork = await call('thread/fork', { threadId: move, cwd: work, excludeTurns: true });
   assert.equal((await select(fork.thread.id)).workspace, 'business');
   await select(fork.thread.id, 'personal');
@@ -411,7 +474,10 @@ try {
   assert.equal(await cli(chats.office), 'west');
   await done(await turn(chats.office, 'MULTIRESTORED'));
   assert.deepEqual(route('MULTIRESTORED'), ['west']);
-  console.log('PASS independent fork and durable primary and additional assignments after daemon restart');
+  await call('thread/resume', { threadId: chosen, excludeTurns: true });
+  assert.equal(await cli(chosen), 'east');
+  assert.equal(usageReads.length, 0, 'resumes and forks must never shop for a new identity');
+  console.log('PASS fork, manual and automatic assignments survive changed limits and daemon restart');
   await stop();
   saveSetup(false);
   await boot();
@@ -419,6 +485,23 @@ try {
   await assert.rejects(create('business'), /disabled|workspace/i);
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
   console.log('PASS disabled feature rejects explicit or previously pinned routing');
+  // Exercise the same private-home workflow offered to the user. Preseed
+  // synthetic grants so no live browser or account is involved.
+  await stop();
+  const trialHome = join(home, '.codex-chat-trial');
+  mkdirSync(trialHome, { mode: 0o700 });
+  writeFileSync(join(trialHome, '.personal-chat-trial'), '');
+  writeFileSync(join(trialHome, 'config.toml'), readFileSync(join(home, 'config.toml')));
+  login(trialHome, 'personal', 'trialowner');
+  for (const a of accounts) login(join(trialHome, 'chat-workspaces', a), a, generation[a]);
+  const beforeTrial = history.size;
+  const helper = fileURLToPath(new URL('../../scripts/personal-chat-trial.py', import.meta.url));
+  const result = await promisify(execFile)('python3', [helper, binary, ...names],
+    { cwd: work, env, timeout: 75000 });
+  assert.match(result.stdout, /Lowest-usage eligible profile for a new chat is personal/);
+  assert.equal(history.size, beforeTrial);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
+  console.log('PASS isolated local trial using only ephemeral chats and no model prompt');
   if (fail) throw fail;
 } catch (error) {
   console.error(error, diagnostics);

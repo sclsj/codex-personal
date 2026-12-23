@@ -9,6 +9,7 @@ on:
       - ".github/scripts/personal-switch-smoke.mjs"
       - ".github/scripts/personal-concurrent-grants.mjs"
       - ".github/scripts/personal-chat-workspaces.mjs"
+      - "scripts/personal-chat-trial.py"
 
 permissions:
   contents: read
