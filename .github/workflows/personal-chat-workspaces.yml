@@ -1,0 +1,48 @@
+name: Per-chat workspace integration
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["auto-resume-usage-limit-*"]
+    paths:
+      - ".github/workflows/personal-chat-workspaces.yml"
+      - ".github/scripts/personal-chat-workspaces.mjs"
+      - "codex-rs/login/src/auth/manager/chat_workspaces.rs"
+      - "codex-rs/core/src/thread_manager.rs"
+      - "codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: per-chat-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shared-daemon:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: codex-rs
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare Linux integration runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libcap-dev libasound2-dev bubblewrap protobuf-compiler
+          bash ../.github/scripts/personal-macos-v8.sh
+      - name: Compile CLI from the current commit
+        run: cargo build --config "$RUNNER_TEMP/v8.toml" --locked -p codex-cli --bin codex
+      - name: Check independent workspace grants in a shared daemon
+        timeout-minutes: 5
+        run: node ../.github/scripts/personal-chat-workspaces.mjs "$PWD/target/debug/codex"
