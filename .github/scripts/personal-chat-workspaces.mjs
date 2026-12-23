@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const binary = process.argv[2];
+const verifyFast = process.argv.includes('--business-fast');
 assert(binary && isAbsolute(binary));
 const home = mkdtempSync('/tmp/cw-');
 const work = mkdtempSync('/tmp/cw-work-');
@@ -93,6 +94,13 @@ const backend = createServer(async (req, res) => {
     const label = [...JSON.stringify(body.input).matchAll(/PIN_TEST_([A-Z]+)/g)].at(-1)?.[1];
     assert(label, 'unexpected inference');
     assert(accounts.includes(a));
+    if (verifyFast) {
+      const now = Date.now();
+      const active = now >= Date.parse('2026-12-01T00:00:00+08:00') && now < Date.parse('2027-01-01T00:00:00+08:00');
+      const fast = active && a === 'business' && label !== 'OFF';
+      assert.equal(body.service_tier ?? null, fast ? 'priority' : null, label + ' request tier');
+      assert.equal(req.headers['x-codex-routing-hint'], 'model=mock-model' + (fast ? ';tier=priority' : ''), label + ' routing');
+    }
     const attempts = history.get(label) ?? [];
     if (attempts.length && label !== 'SHELL') assert.deepEqual(body.input, attempts[0].input, 'original model context changed');
     attempts.push({ account: a, input: body.input });
@@ -132,7 +140,15 @@ const backend = createServer(async (req, res) => {
 });
 await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + backend.address().port;
+const catalogPath = join(home, 'catalog.json');
+if (verifyFast) {
+  const catalog = JSON.parse(readFileSync(new URL('../../codex-rs/models-manager/models.json', import.meta.url)));
+  const model = catalog.models.find(m => m.service_tiers?.some(tier => tier.id === 'priority'));
+  assert(model);
+  writeFileSync(catalogPath, JSON.stringify({ models: [{ ...model, slug: 'mock-model', prefer_websockets: false, use_responses_lite: false }] }));
+}
 writeFileSync(join(home, 'config.toml'), [
+  ...(verifyFast ? ['model_catalog_json = ' + JSON.stringify(catalogPath), 'service_tier = "default"'] : []),
   'model = "mock-model"', 'model_provider = "fixture"', 'approval_policy = "never"',
   // Hosted Linux runners block sandbox namespaces. The only tool invocation
   // is the fixed shell loop from the fixture above, in a disposable directory.
@@ -140,8 +156,8 @@ writeFileSync(join(home, 'config.toml'), [
   'cli_auth_credentials_store = "file"',
   'chatgpt_base_url = "' + base + '/backend-api"', 'suppress_unstable_features_warning = true',
   '[features]', 'seamless_workspace_switch = true', 'auto_resume_usage_limits = true',
-  'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
-  '[analytics]', 'enabled = false', '[model_providers.fixture]', 'name = "Fixture"',
+  'enable_request_compression = false', 'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
+  '[analytics]', 'enabled = false', '[model_providers.fixture]', verifyFast ? 'name = "OpenAI"' : 'name = "Fixture"',
   'base_url = "' + base + '/v1"', 'wire_api = "responses"', 'requires_openai_auth = true',
   'supports_websockets = false', 'request_max_retries = 0', 'stream_max_retries = 0',
 ].join('\n'));
@@ -252,6 +268,18 @@ try {
   await done(live);
   assert.deepEqual(route('LIVE'), ['business']);
   console.log('PASS two independent waits, failed moves, CLI selection and an uninterrupted stream');
+
+  if (verifyFast) {
+    writeFileSync(join(home, 'disable-business-fast'), '');
+    await done(await turn(b, 'OFF'));
+    rmSync(join(home, 'disable-business-fast'));
+    await done(await turn(b, 'ON'));
+    await select(b, 'personal');
+    await done(await turn(b, 'STANDARD'));
+    await select(b, 'business');
+    assert.deepEqual(route('STANDARD'), ['personal']);
+    console.log('PASS per-attempt Fast routing, live opt-out and return to Personal');
+  }
 
   const shell = await turn(await create(), 'SHELL');
   const pid = await until(() => existsSync(join(work, 'started')) &&

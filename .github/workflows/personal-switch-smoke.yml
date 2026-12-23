@@ -16,22 +16,33 @@ permissions:
 
 jobs:
   desktop-clients:
-    runs-on: macos-26
-    timeout-minutes: 10
+    runs-on: macos-15
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Fetch the most recent successful package from this branch
+      - name: Fetch a package built from the same CLI sources
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow personal-macos.yml \
-            --branch "$GITHUB_REF_NAME" --event push --status success --limit 1 \
+            --branch "$GITHUB_REF_NAME" --event push --limit 1 \
             --json databaseId,headSha --jq '.[0]')
           id=$(jq -er .databaseId <<< "$run")
           sha=$(jq -er .headSha <<< "$run")
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$sha" --jq '.tree[] | select(.path == "codex-rs") | .sha')
+          [[ "$tree" == "$(git rev-parse HEAD:codex-rs)" ]] || { echo "No matching CLI build"; exit 1; }
+          # The build publishes its package independently of the regression job.
+          for attempt in {1..110}; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '.jobs[] | select(.name == "build") | .conclusion // "pending"')
+            case "$state" in
+              success) break ;;
+              pending|"") sleep 30 ;;
+              *) echo "Build finished with $state"; exit 1 ;;
+            esac
+          done
           echo "Testing build $sha from run $id" | tee -a "$GITHUB_STEP_SUMMARY"
           gh run download "$id" -R "$GITHUB_REPOSITORY" -n codex-personal-aarch64-apple-darwin -D "$RUNNER_TEMP/build"
           cd "$RUNNER_TEMP/build"
@@ -49,4 +60,6 @@ jobs:
         run: node .github/scripts/personal-concurrent-grants.mjs "$RUNNER_TEMP/package/bin/codex"
       - name: Exercise per-chat workspaces, refresh and recovery in one shared daemon
         timeout-minutes: 4
-        run: node .github/scripts/personal-chat-workspaces.mjs "$RUNNER_TEMP/package/bin/codex"
+        run: |
+          node .github/scripts/personal-chat-workspaces.mjs "$RUNNER_TEMP/package/bin/codex"
+          node .github/scripts/personal-chat-workspaces.mjs "$RUNNER_TEMP/package/bin/codex" --business-fast

@@ -65,4 +65,6 @@ jobs:
           key: shared-daemon-ubuntu-24-v1-${{ steps.source.outputs.tree }}
       - name: Check independent workspace grants in a shared daemon
         timeout-minutes: 5
-        run: node ../.github/scripts/personal-chat-workspaces.mjs "$PWD/target/debug/codex"
+        run: |
+          node ../.github/scripts/personal-chat-workspaces.mjs "$PWD/target/debug/codex"
+          node ../.github/scripts/personal-chat-workspaces.mjs "$PWD/target/debug/codex" --business-fast
