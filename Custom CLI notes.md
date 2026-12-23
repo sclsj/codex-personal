@@ -104,7 +104,10 @@ The response contains `workspace` and `changed`. The API never returns tokens.
 If a grant is rejected, repeat the login for that dedicated home, then reselect
 it for the affected chat. You can also move the paused chat to its other valid
 workspace. The identity checks require readable ChatGPT user and workspace
-claims matching the owner and the saved workspace. A failed check prevents
+claims matching the owner and the saved workspace in both tokens. The plan
+must be Plus for Personal or Business/Team for Business, including after
+refresh. Account discovery must confirm the plan and session access. Missing
+or conflicting evidence blocks the selection. A failed check prevents
 persistence of a mismatched refresh response. These checks supplement the
 server's authorization and do not authenticate JWT signatures themselves.
 

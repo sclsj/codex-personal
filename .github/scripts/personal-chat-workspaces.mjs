@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 const binary = process.argv[2];
 assert(binary && isAbsolute(binary));
 const home = mkdtempSync('/tmp/cw-');
+const work = mkdtempSync('/tmp/cw-work-');
 const dir = join(home, 'chat-workspaces');
 const socketPath = join(home, 'app-server-control', 'app-server-control.sock');
 const accounts = ['personal', 'business'];
@@ -42,7 +43,7 @@ const saveSetup = enabled => writeFileSync(settings, JSON.stringify({ ...setup, 
 saveSetup(true);
 
 const history = new Map();
-let fail, held, rejectBusiness = false, badRefresh = false;
+let fail, held, rejectBusiness, badRefresh = false;
 const send = (res, status, body) => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -65,10 +66,10 @@ const backend = createServer(async (req, res) => {
     const path = req.url.split('?')[0];
     const a = req.headers['chatgpt-account-id'];
     if (path.endsWith('/wham/accounts/check')) {
-      return send(res, 200, { accounts: accounts.filter(id => !rejectBusiness || id !== 'business').map(id => ({
-        id, structure: id === 'personal' ? 'personal' : 'workspace', plan_type: plan(id),
+      return send(res, 200, { accounts: accounts.filter(id => rejectBusiness !== 'missing' || id !== 'business').map(id => ({
+        id, structure: id === 'personal' ? 'personal' : 'workspace', plan_type: id === 'business' && rejectBusiness === 'plan' ? 'plus' : plan(id),
         workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT',
-        can_access_with_session: true,
+        can_access_with_session: id !== 'business' || rejectBusiness !== 'denied',
       })) });
     }
     if (path.endsWith('/wham/settings/user') || path.endsWith('/wham/config/bundle')) return send(res, 200, {});
@@ -110,7 +111,7 @@ const backend = createServer(async (req, res) => {
     if (label === 'SHELL' && attempts.length === 1) {
       event(res, { type: 'response.output_item.done', item: {
         type: 'function_call', call_id: 'shell-call', name: 'exec_command',
-        arguments: JSON.stringify({ workdir: home, shell: '/bin/sh', login: false, yield_time_ms: 60000,
+        arguments: JSON.stringify({ workdir: work, shell: '/bin/sh', login: false, yield_time_ms: 60000,
           cmd: 'echo $$ > started; i=0; while [ ! -e release ]; do i=$((i+1)); [ $i -lt 450 ] || exit 1; sleep 0.1; done; echo survived-$$' }),
       } });
       event(res, { type: 'response.completed', response: { id: 'shell-before-switch' } });
@@ -170,7 +171,7 @@ async function call(method, params) {
   return reply.result;
 }
 async function boot() {
-  child = spawn(binary, ['app-server', '--listen', 'unix://'], { cwd: home, env, stdio: ['ignore', 'ignore', 'pipe'] });
+  child = spawn(binary, ['app-server', '--listen', 'unix://'], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-3500); });
   await until(() => existsSync(socketPath), 'control socket');
   ws = new WebSocket('ws://127.0.0.1:' + relay.address().port + '/rpc');
@@ -194,13 +195,13 @@ async function stop() {
   rmSync(socketPath, { force: true });
 }
 async function create(workspace) {
-  const result = await call('thread/start', { cwd: home, model: 'mock-model',
-    environments: [{ environmentId: 'local', cwd: home }], config: workspace ? { chat_workspace: workspace } : {} });
+  const result = await call('thread/start', { cwd: work, model: 'mock-model',
+    environments: [{ environmentId: 'local', cwd: work }], config: workspace ? { chat_workspace: workspace } : {} });
   return result.thread.id;
 }
 const select = (threadId, workspace) => call('thread/workspace', { threadId, workspace });
 const cli = async (...args) => (await promisify(execFile)(binary, ['app-server', 'workspace', ...args],
-  { cwd: home, env, timeout: 20000 })).stdout.trim();
+  { cwd: work, env, timeout: 20000 })).stdout.trim();
 async function turn(threadId, label) {
   const { turn } = await call('turn/start', { threadId, input: [{ type: 'text', text: 'PIN_TEST_' + label }] });
   return { threadId, turnId: turn.id };
@@ -226,9 +227,11 @@ try {
   await until(() => held, 'live Business stream');
   assert.deepEqual(await select(p), { workspace: 'personal', changed: false });
   assert.equal(await cli(b), 'business');
-  rejectBusiness = true;
-  await assert.rejects(select(move, 'business'), /workspace/i);
-  rejectBusiness = false;
+  for (rejectBusiness of ['missing', 'denied', 'plan']) {
+    await assert.rejects(select(move, 'business'), /workspace/i);
+    assert.equal((await select(move)).workspace, 'personal');
+  }
+  rejectBusiness = undefined;
   login(join(dir, 'business'), 'business', 0, 'wrong-user');
   await assert.rejects(select(move, 'business'), /workspace/i);
   login(join(dir, 'business'), 'business', 0);
@@ -245,10 +248,10 @@ try {
   console.log('PASS two independent waits, failed moves, CLI selection and an uninterrupted stream');
 
   const shell = await turn(await create(), 'SHELL');
-  const pid = await until(() => existsSync(join(home, 'started')) &&
-    readFileSync(join(home, 'started'), 'utf8').trim(), 'running shell');
+  const pid = await until(() => existsSync(join(work, 'started')) &&
+    readFileSync(join(work, 'started'), 'utf8').trim(), 'running shell');
   await select(shell.threadId, 'business');
-  writeFileSync(join(home, 'release'), '');
+  writeFileSync(join(work, 'release'), '');
   await done(shell);
   assert.deepEqual(route('SHELL'), ['personal', 'business']);
   assert(JSON.stringify(history.get('SHELL')[1].input).includes('survived-' + pid));
@@ -281,7 +284,7 @@ try {
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
   console.log('PASS wrong-workspace rotation rejected before persistence, unaffected Business, explicit recovery');
 
-  const fork = await call('thread/fork', { threadId: move, cwd: home, excludeTurns: true });
+  const fork = await call('thread/fork', { threadId: move, cwd: work, excludeTurns: true });
   assert.equal((await select(fork.thread.id)).workspace, 'business');
   await select(fork.thread.id, 'personal');
   assert.equal((await select(move)).workspace, 'business');
@@ -309,4 +312,5 @@ try {
   backend.closeAllConnections();
   backend.close();
   rmSync(home, { recursive: true, force: true });
+  rmSync(work, { recursive: true, force: true });
 }

@@ -53,6 +53,14 @@ impl Pin {
         root.codex_home.join("chat-workspaces").join(&self.workspace)
     }
 
+    fn accepts_plan(&self, plan: Option<AccountPlanType>) -> bool {
+        matches!(
+            (self.workspace.as_str(), plan),
+            ("personal", Some(AccountPlanType::Plus))
+                | ("business", Some(AccountPlanType::Business | AccountPlanType::Team))
+        )
+    }
+
     fn validate_claims(&self, raw: &str) -> io::Result<()> {
         let claims = parse_chatgpt_jwt_claims(raw)
             .map_err(|_| denied("Cannot verify the chat workspace credential"))?;
@@ -60,6 +68,11 @@ impl Pin {
             || claims.chatgpt_user_id.as_ref() != Some(&self.user)
         {
             return Err(denied("Chat workspace credential belongs to another user or workspace"));
+        }
+        if claims.is_fedramp_account()
+            || !self.accepts_plan(claims.chatgpt_plan_type.map(AccountPlanType::from))
+        {
+            return Err(denied("Chat workspace plan does not match the requested profile"));
         }
         Ok(())
     }
@@ -75,15 +88,7 @@ impl Pin {
             return Err(denied("Missing or mismatched chat workspace grant"));
         }
         self.validate_claims(&tokens.access_token)?;
-        self.validate_claims(&tokens.id_token.raw_jwt)?;
-        if !matches!(
-            (self.workspace.as_str(), auth.account_plan_type()),
-            ("personal", Some(AccountPlanType::Plus))
-                | ("business", Some(AccountPlanType::Business | AccountPlanType::Team))
-        ) {
-            return Err(denied("Chat workspace plan does not match the requested profile"));
-        }
-        Ok(())
+        self.validate_claims(&tokens.id_token.raw_jwt)
     }
 
     fn save(&self, assignment: Option<&Path>) -> io::Result<()> {
@@ -114,8 +119,19 @@ impl ChatScope {
 
     pub(super) fn validate(&self, auth: &CodexAuth) -> io::Result<()> {
         let pin = self.pin()?;
-        self.root()?.check_chat_owner(&pin)?;
-        pin.validate(auth)
+        let root = self.root()?;
+        root.check_chat_owner(&pin)?;
+        pin.validate(auth)?;
+        // Recheck on reload, too. A copied owner grant would allow two
+        // independent refresh paths to consume the same rotating credential.
+        let original = root.auth_cached().ok_or_else(|| denied("Chat owner unavailable"))?.get_token_data()?;
+        let selected = auth.get_token_data()?;
+        if original.refresh_token == selected.refresh_token
+            || (original.login_owner_id.is_some() && original.login_owner_id == selected.login_owner_id)
+        {
+            return Err(denied("Sign in independently. Do not copy the daemon login."));
+        }
+        Ok(())
     }
 
     pub(super) fn validate_refresh(&self, refreshed: &RefreshResponse) -> io::Result<()> {
@@ -123,6 +139,9 @@ impl ChatScope {
         self.root()?.check_chat_owner(&pin)?;
         let access = refreshed.access_token.as_deref()
             .ok_or_else(|| denied("Workspace refresh did not return an access token"))?;
+        if refreshed.refresh_token.as_deref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(denied("Workspace refresh returned an empty refresh token"));
+        }
         pin.validate_claims(access)?;
         if let Some(id) = &refreshed.id_token {
             pin.validate_claims(id)?;
@@ -166,6 +185,11 @@ impl AuthManager {
 
     pub fn has_chat_workspace(&self) -> bool {
         self.chat_scope.is_some()
+    }
+
+    pub fn chat_workspace_accepts_plan(&self, plan: Option<AccountPlanType>) -> bool {
+        self.chat_scope.as_ref().and_then(|scope| scope.pin().ok())
+            .is_some_and(|pin| pin.accepts_plan(plan))
     }
 
     pub fn chat_workspace(&self) -> Option<String> {
@@ -237,15 +261,7 @@ impl AuthManager {
             manager.set_workspace_routing_resolver(resolver.clone());
         }
         let manager = Arc::new(manager);
-        let auth = manager.auth_cached().ok_or_else(|| denied("Missing or invalid chat workspace login"))?;
-        pin.validate(&auth)?;
-        let original = self.auth_cached().ok_or_else(|| denied("Chat owner unavailable"))?.get_token_data()?;
-        let selected = auth.get_token_data()?;
-        if original.refresh_token == selected.refresh_token
-            || (original.login_owner_id.is_some() && original.login_owner_id == selected.login_owner_id)
-        {
-            return Err(denied("Sign in independently. Do not copy the daemon login."));
-        }
+        manager.auth_cached().ok_or_else(|| denied("Missing or invalid chat workspace login"))?;
         if let Some(weak) = manager.workspace_routing_resolver.get() {
             let resolver = weak.upgrade().ok_or_else(|| denied("Workspace discovery unavailable"))?;
             resolver.resolve_chat(Arc::clone(&manager), None).await?;

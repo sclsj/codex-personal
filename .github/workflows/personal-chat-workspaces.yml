@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: per-chat-linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   shared-daemon:
@@ -36,13 +36,32 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Identify exact CLI sources
+        id: source
+        run: echo "tree=$(git rev-parse HEAD:codex-rs)" >> "$GITHUB_OUTPUT"
+      - name: Reuse the integration binary only for the same source tree
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        id: executable
+        with:
+          path: codex-rs/target/debug/codex
+          key: shared-daemon-ubuntu-24-v1-${{ steps.source.outputs.tree }}
       - name: Prepare Linux integration runner
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends pkg-config libcap-dev libasound2-dev bubblewrap protobuf-compiler
           bash ../.github/scripts/personal-macos-v8.sh
+      - name: Check strict workspace grants
+        if: steps.executable.outputs.cache-hit != 'true'
+        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-login --lib -- auth::manager::workspace_switching::tests::
       - name: Compile CLI from the current commit
+        if: steps.executable.outputs.cache-hit != 'true'
         run: cargo build --config "$RUNNER_TEMP/v8.toml" --locked -p codex-cli --bin codex
+      - name: Save the compiled CLI for fixture-only changes
+        if: steps.executable.outputs.cache-hit != 'true'
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: codex-rs/target/debug/codex
+          key: shared-daemon-ubuntu-24-v1-${{ steps.source.outputs.tree }}
       - name: Check independent workspace grants in a shared daemon
         timeout-minutes: 5
         run: node ../.github/scripts/personal-chat-workspaces.mjs "$PWD/target/debug/codex"

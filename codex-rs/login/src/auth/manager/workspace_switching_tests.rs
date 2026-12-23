@@ -568,6 +568,9 @@ async fn chat_workspace_refresh_rejects_mismatches_before_persistence() -> anyho
         json!({"access_token": wrong, "id_token": wrong}),
         json!({"access_token": valid, "id_token": wrong}),
         json!({"access_token": token("personal", "another-user", "plus")}),
+        json!({"access_token": token("personal", "user-1", "business")}),
+        json!({"access_token": valid, "id_token": token("personal", "user-1", "free")}),
+        json!({"access_token": valid, "refresh_token": ""}),
         json!({"access_token": "malformed"}),
         json!({"refresh_token": "rotated"}),
     ] {

@@ -509,8 +509,10 @@ impl AccountRequestProcessor {
                         return Err(WorkspaceRoutingError::DuplicateWorkspace.into());
                     }
                     if self.auth_manager.has_chat_workspace()
-                        && (entry.is_deactivated || entry.is_fedramp_compliant_workspace
-                            || entry.can_access_with_session == Some(false))
+                        && (entry.is_deactivated
+                            || entry.is_fedramp_compliant_workspace
+                            || entry.can_access_with_session != Some(true)
+                            || !self.auth_manager.chat_workspace_accepts_plan(entry.plan_type))
                     {
                         return Err(WorkspaceRoutingError::MissingWorkspace.into());
                     }
