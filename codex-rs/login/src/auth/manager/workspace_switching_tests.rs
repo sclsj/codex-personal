@@ -646,7 +646,7 @@ async fn chat_business_profiles_bind_owner_and_independent_memberships() -> anyh
         create_auth_storage(path, AuthCredentialsStoreMode::File, AuthKeyringBackendKind::default())
             .save(&snapshot)?;
     }
-    let preview = AuthManager::chat_workspace_setup(home.path(), &names).await?;
+    let preview = AuthManager::chat_workspace_setup(home.path(), &names, false).await?;
     assert!(!preview.contains("refresh_token"));
     assert!(!preview.contains("studio-0"));
     let mut config: serde_json::Value = serde_json::from_str(&preview)?;
@@ -721,7 +721,7 @@ async fn chat_business_profiles_reject_unsafe_or_ambiguous_assignments() -> anyh
         config["additional_business"][0]["name"] = json!(name);
         std::fs::write(&settings, serde_json::to_vec(&config)?)?;
         assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
-        assert!(AuthManager::chat_workspace_setup(home.path(), &[name.to_string()]).await.is_err());
+        assert!(AuthManager::chat_workspace_setup(home.path(), &[name.to_string()], false).await.is_err());
     }
     config["additional_business"][0] = json!({"name": "copy", "account": "business", "user": "user-1"});
     std::fs::write(&settings, serde_json::to_vec(&config)?)?;
@@ -731,5 +731,36 @@ async fn chat_business_profiles_reject_unsafe_or_ambiguous_assignments() -> anyh
     std::fs::write(&settings, serde_json::to_vec(&config)?)?;
     assert!(root.for_chat_workspace(ThreadId::new(), None, None, false).await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_auto_selection_requires_verified_usage_and_preserves_manual_choices() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+
+    let server = MockServer::start().await;
+    let (home, root, _) = chat_fixture(&server).await?;
+    let settings = home.path().join("chat-workspaces.json");
+    let mut config: serde_json::Value = serde_json::from_str(
+        &AuthManager::chat_workspace_setup(home.path(), &[], true).await?
+    )?;
+    assert_eq!(config["auto_select"], json!(["personal", "business"]));
+    config["enabled"] = json!(true);
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    // No discovery provider is installed in this fixture. Never substitute
+    // the default for a failed automatic selection or leave a provisional pin.
+    let id = ThreadId::new();
+    assert!(root.for_new_chat_workspace(id, false).await.is_err());
+    assert!(!home.path().join(format!("chat-workspaces/threads/{id}.json")).exists());
+    let manual = root.for_chat_workspace(id, None, Some("business"), false).await?.unwrap();
+    assert_eq!(manual.chat_workspace().as_deref(), Some("business"));
+    let restored = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+    assert_eq!(restored.chat_workspace().as_deref(), Some("business"));
+    for invalid in [json!(["personal", "personal"]), json!(["missing"])] {
+        config["auto_select"] = invalid;
+        std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+        assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
+    }
     Ok(())
 }

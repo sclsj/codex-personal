@@ -20,6 +20,31 @@ struct ConsumeRateLimitResetCreditRequest<'a> {
 }
 
 impl Client {
+    /// Read only included Codex usage for a specific membership. Do not opt
+    /// into Reserve, consume a credit or treat absent identity as a match.
+    pub async fn included_chat_usage(
+        &self,
+        account: &str,
+        user: &str,
+    ) -> Result<codex_protocol::protocol::RateLimitSnapshot> {
+        let payload = self.get_rate_limit_status(false).await?;
+        anyhow::ensure!(
+            payload.account_id.as_deref() == Some(account)
+                && payload.user_id.as_deref() == Some(user),
+            "Usage identity does not match the selected chat profile"
+        );
+        anyhow::ensure!(
+            payload.rate_limits.rate_limit.as_ref().and_then(|v| v.as_deref())
+                .is_some_and(|limit| limit.allowed && !limit.limit_reached)
+                && payload.rate_limits.rate_limit_reached_type.as_ref().and_then(|v| v.as_ref()).is_none(),
+            "Included Codex usage unavailable"
+        );
+        Self::rate_limit_snapshots_from_payload(payload.rate_limits)
+            .into_iter()
+            .find(|snapshot| snapshot.limit_id.as_deref() == Some("codex"))
+            .ok_or_else(|| anyhow::anyhow!("Missing Codex usage"))
+    }
+
     pub async fn get_rate_limits_with_reset_credits(&self) -> Result<RateLimitsWithResetCredits> {
         self.get_rate_limits_for_usage(/*supports_luna_reserve*/ false)
             .await

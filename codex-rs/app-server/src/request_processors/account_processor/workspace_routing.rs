@@ -186,6 +186,46 @@ fn workspace_config_load_reason(error: &io::Error) -> String {
 }
 
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
+    fn chat_usage(
+        &self,
+        manager: Arc<codex_login::AuthManager>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<(u8, u8)>> + Send + '_>> {
+        Box::pin(async move {
+            let unavailable = || io::Error::other("No verified included quota for this chat profile");
+            let auth = manager.auth_cached().ok_or_else(unavailable)?;
+            let account = auth.get_account_id().ok_or_else(unavailable)?;
+            let user = auth.get_chatgpt_user_id().ok_or_else(unavailable)?;
+            let config = self.config_manager.load_latest_config(None).await.map_err(|_| unavailable())?;
+            let runtime = self.thread_manager.runtime_auth_for_workspace(&config, &manager)?;
+            let client = BackendClient::from_auth_with_runtime(
+                &config.chatgpt_base_url,
+                &auth,
+                manager.http_client_factory(),
+                runtime.as_ref(),
+                &Default::default(),
+            ).await.map_err(|_| unavailable())?;
+            let snapshot = tokio::time::timeout(
+                Duration::from_secs(8),
+                client.included_chat_usage(&account, &user),
+            ).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+            if !manager.chat_workspace_accepts_plan(snapshot.plan_type)
+                || snapshot.spend_control_reached == Some(true)
+                || snapshot.individual_limit.is_some_and(|limit| limit.remaining_percent <= 0)
+            {
+                return Err(unavailable());
+            }
+            let mut usage = Vec::new();
+            for window in [snapshot.primary, snapshot.secondary].into_iter().flatten() {
+                if !(0.0..100.0).contains(&window.used_percent) {
+                    return Err(unavailable());
+                }
+                usage.push(window.used_percent as u8);
+            }
+            usage.sort_unstable_by(|a, b| b.cmp(a));
+            Ok((*usage.first().ok_or_else(unavailable)?, usage.get(1).copied().unwrap_or(0)))
+        })
+    }
+
     fn resolve_chat(
         &self,
         manager: Arc<codex_login::AuthManager>,

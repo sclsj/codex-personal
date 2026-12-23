@@ -2734,12 +2734,21 @@ impl ThreadManagerState {
                     InitialHistory::Forked(_) => forked_from_thread_id,
                     _ => parent_thread_id,
                 };
-                if let Some(scoped) = Box::pin(self.auth_manager.for_chat_workspace(
-                    id,
-                    inherit,
-                    selection.as_ref().map(|s| s.0.as_str()),
-                    config.ephemeral,
-                )).await.map_err(|e| CodexErr::InvalidRequest(e.to_string()))? {
+                let scoped = if matches!(&initial_history, InitialHistory::New)
+                    && parent_thread_id.is_none()
+                    && !session_source.is_non_root_agent()
+                    && selection.is_none()
+                {
+                    Box::pin(self.auth_manager.for_new_chat_workspace(id, config.ephemeral)).await
+                } else {
+                    Box::pin(self.auth_manager.for_chat_workspace(
+                        id,
+                        inherit,
+                        selection.as_ref().map(|s| s.0.as_str()),
+                        config.ephemeral,
+                    )).await
+                }.map_err(|e| CodexErr::InvalidRequest(e.to_string()))?;
+                if let Some(scoped) = scoped {
                     if !codex_model_provider::provider_uses_first_party_auth_path(&config.model_provider) {
                         return Err(CodexErr::InvalidRequest(
                             "Per-chat workspaces require a ChatGPT-authenticated model provider".to_owned()

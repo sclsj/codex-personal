@@ -664,6 +664,9 @@ enum AppServerSubcommand {
         /// Include Personal, Business and these additional Business login directories.
         #[arg(long, num_args = 0.., value_name = "NAME")]
         setup: Option<Vec<String>>,
+        /// Include all listed profiles in automatic selection for new chats.
+        #[arg(long, requires = "setup")]
+        auto_select: bool,
     },
 
     /// Manage the local app-server daemon.
@@ -1546,10 +1549,10 @@ async fn dispatch_cli(
                         }
                     }
                 },
-                Some(AppServerSubcommand::Workspaces { setup }) => {
+                Some(AppServerSubcommand::Workspaces { setup, auto_select }) => {
                     let home = find_codex_home()?;
                     if let Some(names) = setup {
-                        println!("{}", AuthManager::chat_workspace_setup(&home, &names).await?);
+                        println!("{}", AuthManager::chat_workspace_setup(&home, &names, auto_select).await?);
                     } else {
                         for name in AuthManager::chat_workspace_names(&home).await? {
                             println!("{name}");

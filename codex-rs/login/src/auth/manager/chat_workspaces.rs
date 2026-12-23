@@ -20,6 +20,8 @@ struct Settings {
     owner: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_business: Vec<BusinessProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    auto_select: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,6 +78,12 @@ impl Settings {
                 || !identities.insert((profile.account.as_str(), profile.user.as_str()))
             {
                 return Err(denied("Invalid or duplicate Business profile or identity"));
+            }
+        }
+        let mut candidates = HashSet::new();
+        for name in &self.auto_select {
+            if !names.contains(name.as_str()) || !candidates.insert(name) {
+                return Err(denied("Unknown or duplicate auto-select profile"));
             }
         }
         if !names.contains(self.default.as_str()) {
@@ -292,7 +300,7 @@ impl AuthManager {
 
     /// Preview a disabled configuration from independent file logins. Never
     /// modify the running server, perform a refresh or print token material.
-    pub async fn chat_workspace_setup(home: &Path, names: &[String]) -> io::Result<String> {
+    pub async fn chat_workspace_setup(home: &Path, names: &[String], auto_select: bool) -> io::Result<String> {
         for name in names {
             validate_name(name)?;
         }
@@ -334,6 +342,12 @@ impl AuthManager {
             business: business.account,
             owner: Some(personal.user),
             additional_business: profiles.collect(),
+            auto_select: if auto_select {
+                ["personal".to_string(), "business".to_string()].into_iter()
+                    .chain(names.iter().cloned()).collect()
+            } else {
+                Vec::new()
+            },
         };
         settings.validate()?;
         Ok(serde_json::to_string_pretty(&settings)?)
@@ -366,6 +380,27 @@ impl AuthManager {
         requested: Option<&str>,
         ephemeral: bool,
     ) -> io::Result<Option<Arc<Self>>> {
+        self.load_chat_workspace(thread, inherit, requested, ephemeral, false).await
+    }
+
+    /// Only fresh root chats may choose by usage. Resumes, inherited histories
+    /// and explicit moves must never be reassigned by a quota comparison.
+    pub async fn for_new_chat_workspace(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        ephemeral: bool,
+    ) -> io::Result<Option<Arc<Self>>> {
+        self.load_chat_workspace(thread, None, None, ephemeral, true).await
+    }
+
+    async fn load_chat_workspace(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        inherit: Option<ThreadId>,
+        requested: Option<&str>,
+        ephemeral: bool,
+        fresh: bool,
+    ) -> io::Result<Option<Arc<Self>>> {
         let path = self.chat_assignment(thread);
         let saved = read_optional::<Pin>(&self.chat_assignment(inherit.unwrap_or(thread))).await?;
         let settings = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?;
@@ -382,11 +417,62 @@ impl AuthManager {
             .unwrap_or(&settings.default);
         let owner = self.auth_cached().and_then(|a| a.get_chatgpt_user_id())
             .filter(|u| valid_id(u)).ok_or_else(|| denied("Missing managed chat owner"))?;
-        let pin = settings.resolve(workspace, owner)?;
+        let assignment = (!ephemeral).then_some(path);
+        let (manager, pin) = if fresh && saved.is_none() && !settings.auto_select.is_empty() {
+            self.least_used_chat_workspace(thread, assignment.clone(), &settings, &owner).await?
+        } else {
+            let pin = settings.resolve(workspace, owner)?;
+            if requested.is_none() && saved.as_ref().is_some_and(|old| old != &pin) {
+                return Err(denied("Saved chat workspace no longer matches this login"));
+            }
+            let manager = self.open_chat_profile(thread, assignment.clone(), &pin).await?;
+            (manager, pin)
+        };
+        // No candidate is persisted until it has passed validation and won.
         self.check_chat_owner(&pin)?;
-        if requested.is_none() && saved.as_ref().is_some_and(|old| old != &pin) {
-            return Err(denied("Saved chat workspace no longer matches this login"));
+        pin.save(assignment.as_deref())?;
+        Ok(Some(manager))
+    }
+
+    async fn least_used_chat_workspace(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        assignment: Option<PathBuf>,
+        settings: &Settings,
+        owner: &str,
+    ) -> io::Result<(Arc<Self>, Pin)> {
+        let resolver = self.workspace_routing_resolver.get().and_then(Weak::upgrade)
+            .ok_or_else(|| denied("Automatic selection requires app-server workspace discovery"))?;
+        let mut checks = tokio::task::JoinSet::new();
+        for (index, name) in settings.auto_select.iter().enumerate() {
+            let pin = settings.resolve(name, owner.to_owned())?;
+            let root = Arc::clone(self);
+            let resolver = Arc::clone(&resolver);
+            let path = assignment.clone();
+            checks.spawn(async move {
+                let manager = root.open_chat_profile(thread, path, &pin).await.ok()?;
+                let (peak, other) = resolver.chat_usage(Arc::clone(&manager)).await.ok()?;
+                Some(((peak, other, index), manager, pin))
+            });
         }
+        let mut eligible = Vec::new();
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some(candidate)) = result {
+                eligible.push(candidate);
+            }
+        }
+        let (_, manager, pin) = eligible.into_iter().min_by_key(|candidate| candidate.0)
+            .ok_or_else(|| denied("No auto-select profile has verified available quota. Choose a workspace explicitly or retry later."))?;
+        Ok((manager, pin))
+    }
+
+    async fn open_chat_profile(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        assignment: Option<PathBuf>,
+        pin: &Pin,
+    ) -> io::Result<Arc<Self>> {
+        self.check_chat_owner(pin)?;
         let mut manager = Self::new_from_auth_config(
             AuthConfig {
                 codex_home: pin.home(self),
@@ -404,11 +490,10 @@ impl AuthManager {
         // Retain the application's restrictions. Changing this chat must not
         // revoke the global controller's network permits or other chats' streams.
         manager.owns_network_policy = false;
-        let assignment = (!ephemeral).then_some(path);
         manager.chat_scope = Some(ChatScope {
             root: Arc::downgrade(self),
             pin: RwLock::new(pin.clone()),
-            assignment: assignment.clone(),
+            assignment,
             root_thread: thread,
         });
         if let Some(resolver) = self.workspace_routing_resolver.get() {
@@ -421,8 +506,7 @@ impl AuthManager {
             resolver.resolve_chat(Arc::clone(&manager), None).await?;
         }
         pin.validate(&manager.auth_cached().ok_or_else(|| denied("Workspace validation failed"))?)?;
-        pin.save(assignment.as_deref())?;
-        Ok(Some(manager))
+        Ok(manager)
     }
 
     /// Validate the destination before publishing anything. No token exchange or
