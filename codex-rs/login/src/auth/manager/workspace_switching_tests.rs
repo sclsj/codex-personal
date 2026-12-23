@@ -614,3 +614,122 @@ async fn chat_workspace_refresh_coalesces_across_roots_and_follows_moves() -> an
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
     Ok(())
 }
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_business_profiles_bind_owner_and_independent_memberships() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+
+    let server = MockServer::start().await;
+    let (home, root, original) = chat_fixture(&server).await?;
+    let settings = home.path().join("chat-workspaces.json");
+    let names = ["studio", "office", "east", "west"].map(str::to_string);
+    for (name, account, user) in [
+        ("studio", "business", "user-2"),
+        ("office", "company", "user-3"),
+        ("east", "east-workspace", "user-1"),
+        ("west", "company", "user-4"),
+    ] {
+        let path = home.path().join("chat-workspaces").join(name);
+        std::fs::create_dir_all(&path)?;
+        let mut snapshot = original.clone();
+        let tokens = snapshot.tokens.as_mut().unwrap();
+        tokens.access_token = token(account, user, "business");
+        tokens.id_token = parse_chatgpt_jwt_claims(&tokens.access_token)?;
+        tokens.account_id = Some(account.into());
+        tokens.login_owner_id = Some(format!("login-{name}"));
+        tokens.refresh_token = format!("{name}-0");
+        tokens.oauth_provenance = Some(AccountOAuthProvenance {
+            issuer: server.uri(),
+            client_id: "codex-client".into(),
+        });
+        create_auth_storage(path, AuthCredentialsStoreMode::File, AuthKeyringBackendKind::default())
+            .save(&snapshot)?;
+    }
+    let preview = AuthManager::chat_workspace_setup(home.path(), &names).await?;
+    assert!(!preview.contains("refresh_token"));
+    assert!(!preview.contains("studio-0"));
+    let mut config: serde_json::Value = serde_json::from_str(&preview)?;
+    assert_eq!(config["enabled"], false);
+    assert_eq!(config["owner"], "user-1");
+    config["enabled"] = json!(true);
+    config["default"] = json!("studio");
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    assert_eq!(AuthManager::chat_workspace_names(home.path()).await?.len(), 6);
+    let id = ThreadId::new();
+    let chat = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+    assert_eq!(chat.chat_workspace().as_deref(), Some("studio"));
+    let peer = root.for_chat_workspace(ThreadId::new(), None, Some("business"), false).await?.unwrap();
+    let other = root.for_chat_workspace(ThreadId::new(), None, Some("studio"), false).await?.unwrap();
+    // Two users in the same workspace have distinct credentials. Chats using
+    // a single membership coalesce their refresh into one request.
+    rotation(&server, "business", "business", 1).await;
+    Mock::given(method("POST")).and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(json!({"refresh_token": "studio-0"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": token("business", "user-2", "business"),
+            "refresh_token": "studio-1",
+        }))).expect(1).mount(&server).await;
+    let (a, b, c) = tokio::join!(chat.refresh_token(), peer.refresh_token(), other.refresh_token());
+    a?;
+    b?;
+    c?;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(peer.auth_cached().unwrap().get_token_data()?.refresh_token, "business-1");
+    for manager in [&chat, &other] {
+        assert_eq!(manager.auth_cached().unwrap().get_token_data()?.refresh_token, "studio-1");
+    }
+    assert!(chat.select_chat_workspace(id, "business").await?);
+    assert_eq!(chat.auth_cached().unwrap().get_chatgpt_user_id().as_deref(), Some("user-1"));
+    for name in &names {
+        assert!(chat.select_chat_workspace(id, name).await?);
+        let reloaded = root.for_chat_workspace(id, None, None, false).await?.unwrap();
+        assert_eq!(reloaded.chat_workspace().as_ref(), Some(name));
+    }
+    let saved = std::fs::read(home.path().join(format!("chat-workspaces/threads/{id}.json")))?;
+    for key in ["owner", "user", "account", "name"] {
+        let mut invalid = config.clone();
+        match key {
+            "owner" => invalid["owner"] = json!("other-owner"),
+            "name" => invalid["additional_business"][3]["name"] = json!("office"),
+            _ => invalid["additional_business"][3][key] = json!("other-id"),
+        }
+        std::fs::write(&settings, serde_json::to_vec(&invalid)?)?;
+        assert!(root.for_chat_workspace(id, None, None, false).await.is_err());
+        assert!(chat.select_chat_workspace(id, "west").await.is_err());
+        assert_eq!(chat.chat_workspace().as_deref(), Some("west"));
+        assert_eq!(std::fs::read(home.path().join(format!("chat-workspaces/threads/{id}.json")))?, saved);
+    }
+    assert_eq!(root.auth_cached().unwrap().get_current_auth_json(), Some(original));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_business_profiles_reject_unsafe_or_ambiguous_assignments() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+
+    let server = MockServer::start().await;
+    let (home, root, _) = chat_fixture(&server).await?;
+    let settings = home.path().join("chat-workspaces.json");
+    let mut config = json!({
+        "enabled": true, "default": "personal", "owner": "user-1",
+        "personal": "personal", "business": "business",
+        "additional_business": [{"name": "extra", "account": "company", "user": "user-2"}]
+    });
+    for name in ["", "../test", "/tmp", "Work", "personal", "business", "threads", "a/b", "."] {
+        config["additional_business"][0]["name"] = json!(name);
+        std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+        assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
+        assert!(AuthManager::chat_workspace_setup(home.path(), &[name.to_string()]).await.is_err());
+    }
+    config["additional_business"][0] = json!({"name": "copy", "account": "business", "user": "user-1"});
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    assert!(root.for_chat_workspace(ThreadId::new(), None, None, false).await.is_err());
+    config["additional_business"][0]["user"] = json!("user-2");
+    config["owner"] = serde_json::Value::Null;
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    assert!(root.for_chat_workspace(ThreadId::new(), None, None, false).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Ok(())
+}

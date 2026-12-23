@@ -3,16 +3,31 @@
 use super::*;
 use codex_protocol::ThreadId;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io;
 use std::io::Write;
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     enabled: bool,
     default: String,
     personal: String,
     business: String,
+    // The original pair is implicitly bound to the signed-in owner. Extra
+    // accounts require an explicit owner so another login cannot inherit them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_business: Vec<BusinessProfile>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BusinessProfile {
+    name: String,
+    account: String,
+    user: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +35,71 @@ struct Pin {
     workspace: String,
     account: String,
     user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+// A profile name is a single directory component on a case-insensitive Mac.
+fn validate_name(name: &str) -> io::Result<()> {
+    if name.len() > 64
+        || !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        || matches!(name, "personal" | "business" | "threads")
+    {
+        return Err(denied("Invalid or reserved Business profile name"));
+    }
+    Ok(())
+}
+
+impl Settings {
+    fn validate(&self) -> io::Result<()> {
+        if !valid_id(&self.personal) || !valid_id(&self.business) || self.personal == self.business
+            || self.owner.as_deref().is_some_and(|id| !valid_id(id))
+            || (!self.additional_business.is_empty() && self.owner.is_none())
+        {
+            return Err(denied("Invalid workspace IDs or missing chat workspace owner"));
+        }
+        let mut names = HashSet::from(["personal", "business"]);
+        let mut identities = HashSet::new();
+        if let Some(owner) = self.owner.as_deref() {
+            identities.insert((self.business.as_str(), owner));
+        }
+        for profile in &self.additional_business {
+            validate_name(&profile.name)?;
+            if !valid_id(&profile.account) || !valid_id(&profile.user)
+                || profile.account == self.personal
+                || !names.insert(profile.name.as_str())
+                || !identities.insert((profile.account.as_str(), profile.user.as_str()))
+            {
+                return Err(denied("Invalid or duplicate Business profile or identity"));
+            }
+        }
+        if !names.contains(self.default.as_str()) {
+            return Err(denied("Unknown default chat workspace"));
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, name: &str, owner: String) -> io::Result<Pin> {
+        self.validate()?;
+        if self.owner.as_ref().is_some_and(|id| id != &owner) {
+            return Err(denied("Configured chat workspace owner does not match this login"));
+        }
+        let (account, user, owner) = match name {
+            "personal" => (&self.personal, owner, None),
+            "business" => (&self.business, owner, None),
+            _ => {
+                let profile = self.additional_business.iter().find(|p| p.name == name)
+                    .ok_or_else(|| denied("Unknown chat workspace profile"))?;
+                (&profile.account, profile.user.clone(), Some(owner))
+            }
+        };
+        Ok(Pin { workspace: name.to_owned(), account: account.clone(), user, owner })
+    }
 }
 
 pub(super) struct ChatScope {
@@ -31,8 +111,8 @@ pub(super) struct ChatScope {
 
 // Only the owner of a grant may rotate it. Different root chats have
 // independent lifecycle locks but must serialize refresh on the same store.
-static PERSONAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static BUSINESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+type RotationLocks = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+static ROTATIONS: OnceLock<RotationLocks> = OnceLock::new();
 
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
@@ -49,15 +129,19 @@ async fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> io::Resul
 }
 
 impl Pin {
+    fn owner(&self) -> &str {
+        self.owner.as_deref().unwrap_or(&self.user)
+    }
+
     fn home(&self, root: &AuthManager) -> PathBuf {
         root.codex_home.join("chat-workspaces").join(&self.workspace)
     }
 
     fn accepts_plan(&self, plan: Option<AccountPlanType>) -> bool {
         matches!(
-            (self.workspace.as_str(), plan),
-            ("personal", Some(AccountPlanType::Plus))
-                | ("business", Some(AccountPlanType::Business | AccountPlanType::Team))
+            (self.workspace == "personal", plan),
+            (true, Some(AccountPlanType::Plus))
+                | (false, Some(AccountPlanType::Business | AccountPlanType::Team))
         )
     }
 
@@ -84,7 +168,11 @@ impl Pin {
         // Use the unprojected grant. A workspace switch can retain an older ID token.
         let tokens = auth.get_current_auth_json().and_then(|a| a.tokens)
             .ok_or_else(|| denied("Missing chat workspace credentials"))?;
-        if tokens.account_id.as_ref() != Some(&self.account) || tokens.refresh_token.is_empty() {
+        self.validate_tokens(&tokens)
+    }
+
+    fn validate_tokens(&self, tokens: &TokenData) -> io::Result<()> {
+        if tokens.account_id.as_ref() != Some(&self.account) || tokens.refresh_token.trim().is_empty() {
             return Err(denied("Missing or mismatched chat workspace grant"));
         }
         self.validate_claims(&tokens.access_token)?;
@@ -149,9 +237,22 @@ impl ChatScope {
         Ok(())
     }
 
-    pub(super) async fn rotation(&self) -> io::Result<tokio::sync::MutexGuard<'static, ()>> {
-        let lock = if self.pin()?.workspace == "personal" { &PERSONAL } else { &BUSINESS };
-        Ok(lock.lock().await)
+    pub(super) async fn rotation(&self) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let home = self.home()?;
+        let lock = {
+            let mut locks = ROTATIONS.get_or_init(Mutex::default).lock()
+                .map_err(|_| denied("Chat refresh lock unavailable"))?;
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            let entry = locks.entry(home).or_default();
+            if let Some(lock) = entry.upgrade() {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            }
+        };
+        Ok(lock.lock_owned().await)
     }
 }
 
@@ -166,7 +267,7 @@ impl AuthManager {
     fn check_chat_owner(&self, pin: &Pin) -> io::Result<()> {
         let owner = self.auth_cached().ok_or_else(|| denied("Sign in to the chat workspace owner first"))?;
         if !matches!(&owner, CodexAuth::Chatgpt(_))
-            || owner.get_chatgpt_user_id().as_ref() != Some(&pin.user)
+            || owner.get_chatgpt_user_id().as_deref() != Some(pin.owner())
             || !self.allowed_login_methods().contains(&ForcedLoginMethod::Chatgpt)
         {
             return Err(denied("Chat workspace owner changed or login is restricted"));
@@ -176,6 +277,66 @@ impl AuthManager {
 
     fn chat_assignment(&self, thread: ThreadId) -> PathBuf {
         self.codex_home.join("chat-workspaces").join("threads").join(format!("{thread}.json"))
+    }
+
+    /// Return local profile names only. No login or workspace discovery is performed.
+    pub async fn chat_workspace_names(home: &Path) -> io::Result<Vec<String>> {
+        let Some(settings) = read_optional::<Settings>(&home.join("chat-workspaces.json")).await? else {
+            return Ok(Vec::new());
+        };
+        settings.validate()?;
+        Ok(["personal".to_string(), "business".to_string()].into_iter()
+            .chain(settings.additional_business.into_iter().map(|profile| profile.name))
+            .collect())
+    }
+
+    /// Preview a disabled configuration from independent file logins. Never
+    /// modify the running server, perform a refresh or print token material.
+    pub async fn chat_workspace_setup(home: &Path, names: &[String]) -> io::Result<String> {
+        for name in names {
+            validate_name(name)?;
+        }
+        let mut profiles = Vec::new();
+        let mut grants = HashSet::new();
+        let mut logins = HashSet::new();
+        for name in ["personal", "business"].into_iter().chain(names.iter().map(String::as_str)) {
+            let path = home.join("chat-workspaces").join(name).join("auth.json");
+            let auth = read_optional::<AuthDotJson>(&path).await?
+                .ok_or_else(|| denied("Missing dedicated chat workspace login"))?;
+            if auth.auth_mode != Some(AuthMode::Chatgpt) || auth.last_refresh.is_none() {
+                return Err(denied("Chat workspace requires a managed login"));
+            }
+            let tokens = auth.tokens.ok_or_else(|| denied("Missing chat workspace tokens"))?;
+            let pin = Pin {
+                workspace: name.to_owned(),
+                account: tokens.account_id.clone().unwrap_or_default(),
+                user: tokens.id_token.chatgpt_user_id.clone().unwrap_or_default(),
+                owner: None,
+            };
+            pin.validate_tokens(&tokens)?;
+            if !grants.insert(tokens.refresh_token)
+                || tokens.login_owner_id.is_some_and(|login| !logins.insert(login))
+            {
+                return Err(denied("Sign in separately for every chat workspace"));
+            }
+            profiles.push(BusinessProfile { name: pin.workspace, account: pin.account, user: pin.user });
+        }
+        let mut profiles = profiles.into_iter();
+        let personal = profiles.next().ok_or_else(|| denied("Missing Personal login"))?;
+        let business = profiles.next().ok_or_else(|| denied("Missing Business login"))?;
+        if personal.user != business.user {
+            return Err(denied("Personal and the primary Business login must have the same user"));
+        }
+        let settings = Settings {
+            enabled: false,
+            default: personal.name,
+            personal: personal.account,
+            business: business.account,
+            owner: Some(personal.user),
+            additional_business: profiles.collect(),
+        };
+        settings.validate()?;
+        Ok(serde_json::to_string_pretty(&settings)?)
     }
 
     pub async fn chat_workspaces_enabled(&self) -> io::Result<bool> {
@@ -214,21 +375,14 @@ impl AuthManager {
             }
             return Ok(None);
         };
-        if self.has_external_auth() || self.has_chat_workspace() || settings.personal.is_empty()
-            || settings.business.is_empty() || settings.personal == settings.business
-        {
-            return Err(denied("Invalid or unsupported per-chat workspace setup"));
+        if self.has_external_auth() || self.has_chat_workspace() {
+            return Err(denied("Unsupported per-chat workspace setup"));
         }
         let workspace = requested.or_else(|| saved.as_ref().map(|s| s.workspace.as_str()))
             .unwrap_or(&settings.default);
-        let account = match workspace {
-            "personal" => settings.personal.clone(),
-            "business" => settings.business.clone(),
-            _ => return Err(denied("Expected personal or business")),
-        };
-        let user = self.auth_cached().and_then(|a| a.get_chatgpt_user_id())
-            .filter(|u| !u.is_empty()).ok_or_else(|| denied("Missing managed chat owner"))?;
-        let pin = Pin { workspace: workspace.to_owned(), account, user };
+        let owner = self.auth_cached().and_then(|a| a.get_chatgpt_user_id())
+            .filter(|u| valid_id(u)).ok_or_else(|| denied("Missing managed chat owner"))?;
+        let pin = settings.resolve(workspace, owner)?;
         self.check_chat_owner(&pin)?;
         if requested.is_none() && saved.as_ref().is_some_and(|old| old != &pin) {
             return Err(denied("Saved chat workspace no longer matches this login"));
@@ -284,14 +438,20 @@ impl AuthManager {
         }
         let mut gate = self.workspace_switch_permit().await;
         let root = scope.root()?;
+        let previous = scope.pin()?;
+        root.check_chat_owner(&previous)?;
         let target = root.for_chat_workspace(thread, None, Some(requested), true).await?
             .ok_or_else(|| denied("Per-chat workspaces are disabled"))?;
         let _guard = self.refresh_lock.acquire().await.map_err(|_| denied("Chat refresh unavailable"))?;
-        let next = target.chat_scope.as_ref().unwrap().pin()?;
+        let next = target.chat_scope.as_ref()
+            .ok_or_else(|| denied("Missing destination workspace"))?.pin()?;
+        if next.owner() != previous.owner() || (next.workspace == previous.workspace && next != previous) {
+            return Err(denied("Chat owner or selected profile identity changed"));
+        }
         let auth = target.auth_cached().ok_or_else(|| denied("Chat workspace unavailable"))?;
         next.validate(&auth)?;
         root.check_chat_owner(&next)?;
-        if scope.pin()? == next && Self::auths_equal_for_refresh(
+        if previous == next && Self::auths_equal_for_refresh(
             self.auth_cached().as_ref(), Some(&auth),
         ) {
             return Ok(false);

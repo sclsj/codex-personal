@@ -655,8 +655,15 @@ enum AppServerSubcommand {
     Workspace {
         /// Chat UUID. Omit the workspace to read its current selection.
         thread_id: String,
-        #[arg(value_parser = ["personal", "business"])]
+        /// Configured name, such as personal, business or an additional Business profile.
         workspace: Option<String>,
+    },
+
+    /// List configured chat profiles, or preview a disabled setup from file logins.
+    Workspaces {
+        /// Include Personal, Business and these additional Business login directories.
+        #[arg(long, num_args = 0.., value_name = "NAME")]
+        setup: Option<Vec<String>>,
     },
 
     /// Manage the local app-server daemon.
@@ -1539,6 +1546,16 @@ async fn dispatch_cli(
                         }
                     }
                 },
+                Some(AppServerSubcommand::Workspaces { setup }) => {
+                    let home = find_codex_home()?;
+                    if let Some(names) = setup {
+                        println!("{}", AuthManager::chat_workspace_setup(&home, &names).await?);
+                    } else {
+                        for name in AuthManager::chat_workspace_names(&home).await? {
+                            println!("{name}");
+                        }
+                    }
+                }
                 Some(AppServerSubcommand::Workspace { thread_id, workspace }) => {
                     use codex_app_server_client::RemoteAppServerClient;
                     use codex_app_server_client::RemoteAppServerConnectArgs;
@@ -2564,6 +2581,7 @@ fn app_server_subcommand_name(subcommand: Option<&AppServerSubcommand>) -> &'sta
             AppServerDaemonSubcommand::PidUpdateLoop { .. } => "app-server daemon pid-update-loop",
         },
         Some(AppServerSubcommand::Workspace { .. }) => "app-server workspace",
+        Some(AppServerSubcommand::Workspaces { .. }) => "app-server workspaces",
         Some(AppServerSubcommand::Proxy(_)) => "app-server proxy",
         Some(AppServerSubcommand::GenerateTs(_)) => "app-server generate-ts",
         Some(AppServerSubcommand::GenerateJsonSchema(_)) => "app-server generate-json-schema",
