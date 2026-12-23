@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: per-chat-linux-${{ github.ref }}
+  group: per-chat-integration-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -52,7 +52,8 @@ jobs:
           bash ../.github/scripts/personal-macos-v8.sh
       - name: Check strict workspace grants
         if: steps.executable.outputs.cache-hit != 'true'
-        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-login --lib -- auth::manager::workspace_switching::tests::
+        run: |
+          cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-login --lib -- auth::manager::workspace_switching::tests::
       - name: Compile CLI from the current commit
         if: steps.executable.outputs.cache-hit != 'true'
         run: cargo build --config "$RUNNER_TEMP/v8.toml" --locked -p codex-cli --bin codex
