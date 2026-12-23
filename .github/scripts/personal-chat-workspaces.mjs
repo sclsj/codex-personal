@@ -16,14 +16,24 @@ const home = mkdtempSync('/tmp/cw-');
 const work = mkdtempSync('/tmp/cw-work-');
 const dir = join(home, 'chat-workspaces');
 const socketPath = join(home, 'app-server-control', 'app-server-control.sock');
-const accounts = ['personal', 'business'];
+// Two pairs share an organization ID but have different users. Another
+// organization is accessible from the same user as the original login.
+const extra = {
+  studio: { account: 'business', user: 'studio-user' },
+  office: { account: 'company', user: 'office-user' },
+  east: { account: 'region', user: 'fixture-user' },
+  west: { account: 'company', user: 'west-user' },
+};
+const names = Object.keys(extra);
+const accounts = ['personal', 'business', ...names];
+const accountId = name => extra[name]?.account ?? name;
 const plan = a => a === 'personal' ? 'plus' : 'business';
-const generation = { personal: 0, business: 0 };
+const generation = Object.fromEntries(accounts.map(a => [a, 0]));
 const expiry = Math.floor(Date.now() / 1000) + 86400;
-const token = (a, n, user = 'fixture-user') => [
+const token = (a, n, user = extra[a]?.user ?? 'fixture-user') => [
   { alg: 'none', typ: 'JWT' },
   { email: 'local@example.invalid', exp: expiry, jti: a + '-' + n, 'https://api.openai.com/auth': {
-    chatgpt_user_id: user, chatgpt_account_id: a, chatgpt_plan_type: plan(a),
+    chatgpt_user_id: user, chatgpt_account_id: accountId(a), chatgpt_plan_type: plan(a),
   } },
 ].map(v => Buffer.from(JSON.stringify(v)).toString('base64url')).join('.') + '.c2ln';
 function login(path, a, n, user) {
@@ -31,7 +41,7 @@ function login(path, a, n, user) {
   const jwt = token(a, n, user);
   writeFileSync(join(path, 'auth.json'), JSON.stringify({
     auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
-    tokens: { account_id: a, access_token: jwt, id_token: jwt,
+    tokens: { account_id: accountId(a), access_token: jwt, id_token: jwt,
       login_owner_id: a + '-login-' + n, refresh_token: a + '-' + n },
   }));
 }
@@ -65,9 +75,10 @@ function finish(res, id) {
 const backend = createServer(async (req, res) => {
   try {
     const path = req.url.split('?')[0];
-    const a = req.headers['chatgpt-account-id'];
+    const a = accounts.find(name => req.headers.authorization === 'Bearer ' + token(name, generation[name]));
     if (path.endsWith('/wham/accounts/check')) {
-      return send(res, 200, { accounts: accounts.filter(id => rejectBusiness !== 'missing' || id !== 'business').map(id => ({
+      const memberships = extra[a] ? [accountId(a)] : ['personal', 'business'];
+      return send(res, 200, { accounts: memberships.filter(id => rejectBusiness !== 'missing' || id !== 'business').map(id => ({
         id, structure: id === 'personal' ? 'personal' : 'workspace', plan_type: id === 'business' && rejectBusiness === 'plan' ? 'plus' : plan(id),
         workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT',
         can_access_with_session: id !== 'business' || rejectBusiness !== 'denied',
@@ -85,7 +96,7 @@ const backend = createServer(async (req, res) => {
       const target = accounts.find(id => body.refresh_token === id + '-' + generation[id]);
       assert(target, 'rotated or global grant reused');
       if (badRefresh) {
-        assert.equal(target, 'personal');
+        assert.equal(target, badRefresh);
         return send(res, 200, { access_token: token('business', 'incorrect'), refresh_token: 'bad-refresh' });
       }
       const next = ++generation[target];
@@ -93,11 +104,12 @@ const backend = createServer(async (req, res) => {
     }
     const label = [...JSON.stringify(body.input).matchAll(/PIN_TEST_([A-Z]+)/g)].at(-1)?.[1];
     assert(label, 'unexpected inference');
-    assert(accounts.includes(a));
+    assert(accounts.includes(a), 'unexpected inference credential');
+    assert.equal(req.headers['chatgpt-account-id'], accountId(a), 'workspace header and login diverged');
     if (verifyFast) {
       const now = Date.now();
       const active = now >= Date.parse('2026-12-01T00:00:00+08:00') && now < Date.parse('2027-01-01T00:00:00+08:00');
-      const fast = active && a === 'business' && label !== 'OFF';
+      const fast = active && a !== 'personal' && label !== 'OFF';
       assert.equal(body.service_tier ?? null, fast ? 'priority' : null, label + ' request tier');
       assert.equal(req.headers['x-codex-routing-hint'], 'model=mock-model' + (fast ? ';tier=priority' : ''), label + ' routing');
     }
@@ -107,12 +119,15 @@ const backend = createServer(async (req, res) => {
     history.set(label, attempts);
     console.log(label, attempts.length, a);
     assert.equal(req.headers.authorization, 'Bearer ' + token(a, generation[a]), 'unexpected credential');
-    if (['WAIT', 'MOVE', 'STOP'].includes(label) && attempts.length === 1) {
+    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE'].includes(label) && attempts.length === 1) {
       res.setHeader('x-codex-active-limit', 'codex');
       return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
     }
-    if ((label === 'ROTATE' && generation.business === 0) || (label === 'MISMATCH' && a === 'personal'))
+    if ((label.startsWith('REFRESH') && generation[a] === 0)
+        || (label === 'ROTATE' && generation.business === 0)
+        || (label === 'WRONGUSER' && a === 'studio')
+        || (label === 'MISMATCH' && a === 'personal'))
       return send(res, 401, { error: { code: 'token_expired', message: 'expired fixture' } });
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     event(res, { type: 'response.created', response: { id: label } });
@@ -222,8 +237,9 @@ async function create(workspace) {
   return result.thread.id;
 }
 const select = (threadId, workspace) => call('thread/workspace', { threadId, workspace });
-const cli = async (...args) => (await promisify(execFile)(binary, ['app-server', 'workspace', ...args],
+const appServer = async (...args) => (await promisify(execFile)(binary, ['app-server', ...args],
   { cwd: work, env, timeout: 20000 })).stdout.trim();
+const cli = (...args) => appServer('workspace', ...args);
 async function turn(threadId, label) {
   const { turn } = await call('turn/start', { threadId, input: [{ type: 'text', text: 'PIN_TEST_' + label }] });
   return { threadId, turnId: turn.id };
@@ -249,6 +265,56 @@ try {
   await until(() => held, 'live Business stream');
   assert.deepEqual(await select(p), { workspace: 'personal', changed: false });
   assert.equal(await cli(b), 'business');
+  assert.deepEqual((await appServer('workspaces')).split('\n'), ['personal', 'business']);
+  await assert.rejects(create('studio'), /profile|workspace/i);
+  const preview = JSON.parse(await appServer('workspaces', '--setup', ...names));
+  assert.deepEqual(preview, { ...setup, enabled: false, owner: 'fixture-user',
+    additional_business: names.map(name => ({ name, ...extra[name] })) });
+  assert.deepEqual(JSON.parse(readFileSync(settings)), setup, 'preview modified the active setup');
+  Object.assign(setup, preview, { enabled: true });
+  saveSetup(true);
+  assert.deepEqual((await appServer('workspaces')).split('\n'), accounts);
+  const chats = {};
+  for (const name of names) chats[name] = await create(name);
+  await Promise.all(names.map(async name => {
+    const label = 'REFRESH' + name.toUpperCase();
+    await done(await turn(chats[name], label));
+    assert(route(label).every(value => value === name));
+    assert.equal(generation[name], 1);
+    const data = JSON.parse(readFileSync(join(dir, name, 'auth.json')));
+    assert.equal(data.tokens.refresh_token, name + '-1');
+  }));
+  assert.equal(generation.personal, 0);
+  assert.equal(generation.business, 0);
+  assert.deepEqual(route('WAIT'), ['personal']);
+  assert.deepEqual(route('MOVE'), ['personal']);
+  assert(!held.destroyed);
+  console.log('PASS four additional Business logins refreshed concurrently beside two waits and a live stream');
+
+  const moved = await turn(chats.office, 'ACCOUNTMOVE');
+  await paused(moved);
+  await assert.rejects(select(chats.office, '../west'), /profile|workspace/i);
+  assert.equal(await cli(chats.office, 'west'), 'west');
+  await done(moved);
+  assert.deepEqual(route('ACCOUNTMOVE'), ['office', 'west']);
+  assert.equal((await select(chats.west)).workspace, 'west');
+  assert.deepEqual(route('WAIT'), ['personal']);
+  assert.deepEqual(route('MOVE'), ['personal']);
+  console.log('PASS a quota-paused chat moved between two logins in the same workspace with unchanged input');
+
+  const studioLogin = join(dir, 'studio', 'auth.json');
+  const originalStudio = readFileSync(studioLogin, 'utf8');
+  badRefresh = 'studio';
+  const mismatch = await turn(chats.studio, 'WRONGUSER');
+  await paused(mismatch, 'Chat paused');
+  badRefresh = false;
+  assert.equal(readFileSync(studioLogin, 'utf8'), originalStudio);
+  await done(await turn(chats.east, 'UNAFFECTED'));
+  await select(chats.studio, 'business');
+  await done(mismatch);
+  assert.equal(route('WRONGUSER').at(-1), 'business');
+  assert(!held.destroyed);
+  console.log('PASS same workspace with the wrong user rejected before persistence and explicit recovery');
   for (rejectBusiness of ['missing', 'denied', 'plan']) {
     await assert.rejects(select(move, 'business'), /workspace/i);
     assert.equal((await select(move)).workspace, 'personal');
@@ -306,7 +372,7 @@ try {
   console.log('PASS workspace-only refresh, manual Stop, and original Personal wait');
 
   const before = readFileSync(join(dir, 'personal/auth.json'), 'utf8');
-  badRefresh = true;
+  badRefresh = 'personal';
   const bad = await turn(await create(), 'MISMATCH');
   await paused(bad, 'Chat paused');
   assert.equal(readFileSync(join(dir, 'personal/auth.json'), 'utf8'), before);
@@ -328,7 +394,11 @@ try {
   assert.equal((await select(move)).workspace, 'business');
   await done(await turn(move, 'RESTORED'));
   assert.deepEqual(route('RESTORED'), ['business']);
-  console.log('PASS independent fork and durable assignment after daemon restart');
+  await call('thread/resume', { threadId: chats.office, excludeTurns: true });
+  assert.equal(await cli(chats.office), 'west');
+  await done(await turn(chats.office, 'MULTIRESTORED'));
+  assert.deepEqual(route('MULTIRESTORED'), ['west']);
+  console.log('PASS independent fork and durable primary and additional assignments after daemon restart');
   await stop();
   saveSetup(false);
   await boot();

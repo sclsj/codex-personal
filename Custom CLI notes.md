@@ -31,47 +31,85 @@ run `touch ~/.codex/disable-business-fast`. Remove that file to re-enable the ru
 The override expires at 00:00 on January 1, 2027 in Shanghai. Disabling it or
 reaching that time restores your configured speed. The override never saves Fast.
 
-## Optional per-chat Personal and Business workspaces
+## Optional per-chat accounts and workspaces
 
 This backend feature is off by default. The desktop picker remains global and
 cannot select a chat yet. With this feature enabled, the server rejects global
 workspace changes. Use the running daemon's CLI or the RPC below. School has a
 separate home and needs no change.
 
-**Data boundary.** Moving a chat allows its existing conversation and tool
-results to be sent to the selected workspace. The chat keeps its local files,
-history and active commands. This is not a sandbox between workspaces. Use only
-with two workspaces where you are allowed to share the chat's content.
+Each chat can use Personal, its paired Business workspace, or a named Business
+profile signed in with another account. Two different users in the same
+organization can have separate profiles. Each profile has independent
+credentials. Chats sharing a profile coordinate refresh. Codex never chooses
+another account automatically when quota runs out.
+
+**Data boundary.** Moving a chat allows the selected account and organization
+to receive its existing conversation and tool results. Local history, files and
+running commands are shared. Only move content you are allowed to share.
+Anyone with access to this daemon can select a configured profile.
 
 ### Setup when deploying
 
-Use the patched executable as `codex` below. Keep the existing daemon owner
-login in the main Codex home. Sign in twice with the same user, once for each
-workspace, in dedicated homes. Never copy or link the daemon's credential file.
-Each sign-in gets its own rotating refresh token. Do not run a second daemon
-against a grant directory.
+Use the patched executable as `codex`. Keep the existing daemon owner login in
+the main Codex home. Existing two-workspace settings and saved chats still
+work. To add accounts, sign in only for the new profiles and include all
+additional names in the preview below.
+
+Choose a stable name for each extra Business login. Names start with a lowercase
+ASCII letter and contain up to 64 lowercase letters, digits, hyphens or
+underscores. The names `personal`, `business` and `threads` are reserved.
+For example, to set up a fresh installation with two additional accounts,
+run the following commands, completing each browser sign-in separately.
 
 ```sh
 home="${CODEX_HOME:-$HOME/.codex}"
-mkdir -p "$home/chat-workspaces/personal" "$home/chat-workspaces/business"
-chmod 700 "$home/chat-workspaces" "$home/chat-workspaces/personal" "$home/chat-workspaces/business"
-CODEX_HOME="$home/chat-workspaces/personal" codex -c 'cli_auth_credentials_store="file"' login
-CODEX_HOME="$home/chat-workspaces/business" codex -c 'cli_auth_credentials_store="file"' login
+mkdir -p "$home/chat-workspaces"
+chmod 700 "$home/chat-workspaces"
+for name in personal business studio office; do
+  folder="$home/chat-workspaces/$name"
+  mkdir -p "$folder" && chmod 700 "$folder" || break
+  CODEX_HOME="$folder" codex -c 'cli_auth_credentials_store="file"' login || break
+done
+codex app-server workspaces --setup studio office
 ```
 
-Choose Plus for the first login and Business for the second. Read just the two
-workspace IDs with `jq -r '.tokens.account_id' "$home"/chat-workspaces/{personal,business}/auth.json`.
-The settings file contains IDs only. Do not put tokens in it or share the login files.
-After both logins are ready, create `$home/chat-workspaces.json` with your IDs.
+For `personal`, choose Plus. For `business`, choose the paired Business
+workspace on the same user as Personal and the main daemon. For each remaining
+name, sign in to the intended account and choose its Business workspace.
+Never copy or link a credential file or run a second server against these
+directories. Each sign-in needs a separate refresh grant.
+
+The preview reads the dedicated file logins locally, checks their identity and
+plan claims, and prints a disabled configuration without tokens. It leaves the
+running server and settings untouched. With four extra accounts use, for example,
+`codex app-server workspaces --setup studio office east west`. With only the
+original pair use `codex app-server workspaces --setup`.
+
+Review the IDs, choose the default for unassigned chats and set `enabled` to
+`true` in `$home/chat-workspaces.json` when ready. Here is an example with two
+additional logins. The second one shares the primary Business workspace ID.
 
 ```json
 {
   "enabled": true,
   "default": "personal",
   "personal": "PERSONAL_ACCOUNT_ID",
-  "business": "BUSINESS_ACCOUNT_ID"
+  "business": "BUSINESS_ACCOUNT_ID",
+  "owner": "DAEMON_USER_ID",
+  "additional_business": [
+    { "name": "studio", "account": "STUDIO_ACCOUNT_ID", "user": "STUDIO_USER_ID" },
+    { "name": "office", "account": "BUSINESS_ACCOUNT_ID", "user": "OFFICE_USER_ID" }
+  ]
 }
 ```
+
+The owner ID is required with additional profiles. Each profile binds one
+unique combination of user ID and account ID. Keep the names and identities
+stable. Before deleting a profile, move its saved chats to another valid
+profile. A missing or reassigned name blocks resume instead of sending the
+conversation to a different account. To recover, restore the previous mapping
+and login. Changes to the list are picked up when loading or moving chats.
 
 Enable `auto_resume_usage_limits` to wait at quota limits. The December speed
 rule also requires `seamless_workspace_switch` and the normal Fast capability.
@@ -84,12 +122,16 @@ An ordinary fork inherits the saved workspace and can be moved independently.
 ### Inspect or move one loaded chat
 
 ```sh
+codex app-server workspaces
 codex app-server workspace CHAT_UUID
+codex app-server workspace CHAT_UUID studio
 codex app-server workspace CHAT_UUID business
 codex app-server workspace CHAT_UUID personal
 ```
 
-Use the UUID of a loaded root chat. The command connects to the current
+The plural command lists configured names without verifying availability.
+For inspection or a move, use the UUID of a loaded root chat. The singular
+command connects to the current
 home's control socket and never starts or restarts the daemon. The original
 quota-paused turn retries on a successful move without a new user message.
 A running request can finish on the original workspace. Future model requests
@@ -98,13 +140,13 @@ stays stopped.
 
 Clients can use `thread/start` with `config: { "chat_workspace": "business" }`.
 Use `thread/workspace` with `{"threadId":"CHAT_UUID"}` to read the selection,
-or add `"workspace":"personal"` or `"workspace":"business"` to change it.
+or add `"workspace":"studio"` to change it. Both methods accept any configured name.
 The response contains `workspace` and `changed`. The API never returns tokens.
 
 If a grant is rejected, repeat the login for that dedicated home, then reselect
-it for the affected chat. You can also move the paused chat to its other valid
-workspace. The identity checks require readable ChatGPT user and workspace
-claims matching the owner and the saved workspace in both tokens. The plan
+it for the affected chat. You can also move the paused chat to another valid
+profile. Both tokens must contain the selected profile's ChatGPT user and
+workspace IDs. The daemon must still be signed in as the configured owner. The plan
 must be Plus for Personal or Business/Team for Business, including after
 refresh. Account discovery must confirm the plan and session access. Missing
 or conflicting evidence blocks the selection. A failed check prevents
