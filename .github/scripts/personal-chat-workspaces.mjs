@@ -134,7 +134,10 @@ await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + backend.address().port;
 writeFileSync(join(home, 'config.toml'), [
   'model = "mock-model"', 'model_provider = "fixture"', 'approval_policy = "never"',
-  'sandbox_mode = "workspace-write"', 'cli_auth_credentials_store = "file"',
+  // Hosted Linux runners block sandbox namespaces. The only tool invocation
+  // is the fixed shell loop from the fixture above, in a disposable directory.
+  process.platform === 'linux' ? 'sandbox_mode = "danger-full-access"' : 'sandbox_mode = "workspace-write"',
+  'cli_auth_credentials_store = "file"',
   'chatgpt_base_url = "' + base + '/backend-api"', 'suppress_unstable_features_warning = true',
   '[features]', 'seamless_workspace_switch = true', 'auto_resume_usage_limits = true',
   'shell_snapshot = false', 'apps = false', 'tool_suggest = false', 'recommended_plugins = false',
@@ -189,8 +192,11 @@ async function stop() {
   ws?.close();
   if (child && child.exitCode === null && !child.signalCode) {
     const exited = new Promise(resolve => child.once('exit', resolve));
-    child.kill('SIGTERM');
+    const daemon = child;
+    daemon.kill('SIGTERM');
+    const deadline = setTimeout(() => daemon.kill('SIGKILL'), 3000);
     await exited;
+    clearTimeout(deadline);
   }
   rmSync(socketPath, { force: true });
 }
@@ -304,7 +310,10 @@ try {
   console.log('PASS disabled feature rejects explicit or previously pinned routing');
   if (fail) throw fail;
 } catch (error) {
-  console.error(diagnostics);
+  console.error(error, diagnostics);
+  if (history.get('SHELL')?.length > 1) {
+    console.error(history.get('SHELL')[1].input.filter(i => i.call_id === 'shell-call'));
+  }
   throw error;
 } finally {
   await stop();
