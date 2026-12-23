@@ -21,7 +21,7 @@ const socketPath = join(home, 'app-server-control', 'app-server-control.sock');
 const extra = {
   studio: { account: 'business', user: 'studio-user' },
   office: { account: 'company', user: 'office-user' },
-  east: { account: 'region', user: 'fixture-user' },
+  east: { account: 'region', user: verifyFast ? 'east-user' : 'fixture-user' },
   west: { account: 'company', user: 'west-user' },
 };
 const names = Object.keys(extra);
@@ -29,6 +29,9 @@ const accounts = ['personal', 'business', ...names];
 const accountId = name => extra[name]?.account ?? name;
 const plan = a => a === 'personal' ? 'plus' : 'business';
 const generation = Object.fromEntries(accounts.map(a => [a, 0]));
+const refreshing = new Set();
+let releaseRefresh;
+const allRefreshing = new Promise(resolve => { releaseRefresh = resolve; });
 const expiry = Math.floor(Date.now() / 1000) + 86400;
 const token = (a, n, user = extra[a]?.user ?? 'fixture-user') => [
   { alg: 'none', typ: 'JWT' },
@@ -98,6 +101,14 @@ const backend = createServer(async (req, res) => {
       if (badRefresh) {
         assert.equal(target, badRefresh);
         return send(res, 200, { access_token: token('business', 'incorrect'), refresh_token: 'bad-refresh' });
+      }
+      if (extra[target] && generation[target] === 0) {
+        // A single shared Business lock would deadlock here. Hold each first
+        // rotation until all four independent profiles have reached the issuer.
+        assert(!refreshing.has(target), 'concurrent refresh reused the same grant');
+        refreshing.add(target);
+        if (refreshing.size === names.length) releaseRefresh();
+        await allRefreshing;
       }
       const next = ++generation[target];
       return send(res, 200, { access_token: token(target, next), refresh_token: target + '-' + next });
@@ -267,6 +278,8 @@ try {
   assert.equal(await cli(b), 'business');
   assert.deepEqual((await appServer('workspaces')).split('\n'), ['personal', 'business']);
   await assert.rejects(create('studio'), /profile|workspace/i);
+  const pair = JSON.parse(await appServer('workspaces', '--setup'));
+  assert.deepEqual(pair, { ...setup, enabled: false, owner: 'fixture-user' });
   const preview = JSON.parse(await appServer('workspaces', '--setup', ...names));
   assert.deepEqual(preview, { ...setup, enabled: false, owner: 'fixture-user',
     additional_business: names.map(name => ({ name, ...extra[name] })) });
