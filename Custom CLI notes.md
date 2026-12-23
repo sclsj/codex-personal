@@ -49,6 +49,39 @@ to receive its existing conversation and tool results. Local history, files and
 running commands are shared. Only move content you are allowed to share.
 Anyone with access to this daemon can select a configured profile.
 
+### Try it locally without replacing the desktop daemon
+
+The desktop Add account flow does not create these profiles. Download the
+Apple silicon package from the matching GitHub release and unpack it in a
+separate directory. Run the helper from this checkout on the Mac, pointing
+it at the unpacked executable. Do not run the managed installer for this test.
+
+```sh
+python3 scripts/personal-chat-trial.py /path/to/unpacked/bin/codex studio office
+```
+
+Omit the names to try only Personal and Business. Add up to four names for the
+six-profile scenario covered in CI. The helper opens a browser for each
+missing login. Choose Personal twice, first for the trial server owner and
+then for the independent Plus profile. Next choose the matching Business
+workspace, then each named Business account. If the browser reuses the wrong
+account, open the sign-in link from the terminal in the correct browser profile.
+
+The helper saves sign-ins in a private `~/.codex-chat-trial` directory, separate
+from both desktop homes. It launches a temporary app server over standard
+input and output, verifies each profile with an empty ephemeral chat, then
+reports the lowest-usage eligible selection. It sends no chat prompt. Login,
+membership, usage and any necessary token refreshes contact the real service.
+The trial server exits afterward. A repeat run reuses the saved trial logins
+and regenerates only the trial's profile settings. Keep these files private.
+
+To correct a login, close the trial first, then run the following against
+that one trial directory. Use `~/.codex-chat-trial` itself for the trial owner.
+
+```sh
+CODEX_HOME="$HOME/.codex-chat-trial/chat-workspaces/studio" /path/to/unpacked/bin/codex -c 'cli_auth_credentials_store="file"' login
+```
+
 ### Setup when deploying
 
 Use the patched executable as `codex`. Keep the existing daemon owner login in
@@ -114,10 +147,34 @@ and login. Changes to the list are picked up when loading or moving chats.
 Enable `auto_resume_usage_limits` to wait at quota limits. The December speed
 rule also requires `seamless_workspace_switch` and the normal Fast capability.
 The new selection applies when a chat loads. Existing loaded chats keep the
-mode they started with. A first load without a saved assignment uses the
-default, including older chats. An explicit selection is saved per chat under
+mode they started with. Older chats without an assignment use the default.
+New chats use the default unless you select a profile or enable the usage
+comparison below. The selection is saved per chat under
 `$home/chat-workspaces/threads/`. Child agents share the root selection.
 An ordinary fork inherits the saved workspace and can be moved independently.
+
+### Automatically select the least-used account for new chats
+
+Opt in by adding an ordered list to `chat-workspaces.json`, for example
+`"auto_select": ["personal", "business", "studio", "office"]`. To preview a
+complete disabled configuration including every listed profile, use
+`codex app-server workspaces --auto-select --setup studio office`. Review the
+list before enabling it. Include only organizations permitted to receive
+your new chats and their project context.
+
+A fresh root chat compares live included Codex usage in parallel. The lower
+of the profiles' highest used percentages wins, so 20% over five hours and 25% weekly
+beats 1% over five hours and 90% weekly. Ties use the other reported window, then
+list order. Missing or mismatched user, workspace or plan evidence, a denied
+or exhausted allowance, no usable windows, and failed usage reads make a
+profile ineligible. If nothing qualifies, the request fails without selecting
+an account. An explicit profile still works independently of this comparison.
+The comparison does not redeem reset credits or request Reserve.
+
+Existing chats, forks, child agents and manually selected profiles skip the
+comparison. A quota pause never transfers an existing conversation to another
+account automatically. Remove `auto_select` or use `[]` to disable the rule for
+future chats without restarting the daemon.
 
 ### Inspect or move one loaded chat
 
@@ -131,8 +188,7 @@ codex app-server workspace CHAT_UUID personal
 
 The plural command lists configured names without verifying availability.
 For inspection or a move, use the UUID of a loaded root chat. The singular
-command connects to the current
-home's control socket and never starts or restarts the daemon. The original
+command connects to the current home's control socket and never starts or restarts the daemon. The original
 quota-paused turn retries on a successful move without a new user message.
 A running request can finish on the original workspace. Future model requests
 use the new one. A rejected move keeps the prior assignment. A stopped turn
