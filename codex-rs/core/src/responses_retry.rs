@@ -73,8 +73,11 @@ pub(crate) async fn handle_response_stream_error(
     {
         return Ok(());
     }
-    if matches!(err.details(), CodexErrorDetails::RefreshTokenFailed(_))
-        && sess.services.auth_manager.has_chat_workspace()
+    if sess.services.auth_manager.has_chat_workspace()
+        && (matches!(err.details(), CodexErrorDetails::RefreshTokenFailed(_))
+            || (err.http_status_code_value() == Some(401)
+                && sess.services.auth_manager.auth_cached()
+                    .is_some_and(|auth| auth.is_personal_access_token_auth())))
         && let Some(epoch) = client_session.request_workspace_epoch(&sess.services.auth_manager)
     {
         // The caller races this wait against Stop and steering. Only an explicit

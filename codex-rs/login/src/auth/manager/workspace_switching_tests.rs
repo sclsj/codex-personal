@@ -646,7 +646,7 @@ async fn chat_business_profiles_bind_owner_and_independent_memberships() -> anyh
         create_auth_storage(path, AuthCredentialsStoreMode::File, AuthKeyringBackendKind::default())
             .save(&snapshot)?;
     }
-    let preview = AuthManager::chat_workspace_setup(home.path(), &names, false).await?;
+    let preview = AuthManager::chat_workspace_setup(home.path(), &names, false, false, &crate::test_support::transport_default_auth_route_config()).await?;
     assert!(!preview.contains("refresh_token"));
     assert!(!preview.contains("studio-0"));
     let mut config: serde_json::Value = serde_json::from_str(&preview)?;
@@ -721,7 +721,7 @@ async fn chat_business_profiles_reject_unsafe_or_ambiguous_assignments() -> anyh
         config["additional_business"][0]["name"] = json!(name);
         std::fs::write(&settings, serde_json::to_vec(&config)?)?;
         assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
-        assert!(AuthManager::chat_workspace_setup(home.path(), &[name.to_string()], false).await.is_err());
+        assert!(AuthManager::chat_workspace_setup(home.path(), &[name.to_string()], false, false, &crate::test_support::transport_default_auth_route_config()).await.is_err());
     }
     config["additional_business"][0] = json!({"name": "copy", "account": "business", "user": "user-1"});
     std::fs::write(&settings, serde_json::to_vec(&config)?)?;
@@ -743,7 +743,7 @@ async fn chat_auto_selection_requires_verified_usage_and_preserves_manual_choice
     let (home, root, _) = chat_fixture(&server).await?;
     let settings = home.path().join("chat-workspaces.json");
     let mut config: serde_json::Value = serde_json::from_str(
-        &AuthManager::chat_workspace_setup(home.path(), &[], true).await?
+        &AuthManager::chat_workspace_setup(home.path(), &[], true, false, &crate::test_support::transport_default_auth_route_config()).await?
     )?;
     assert_eq!(config["auto_select"], json!(["personal", "business"]));
     config["enabled"] = json!(true);
@@ -762,5 +762,50 @@ async fn chat_auto_selection_requires_verified_usage_and_preserves_manual_choice
         std::fs::write(&settings, serde_json::to_vec(&config)?)?;
         assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn token_owner_requires_a_pat_and_rejects_ambiguous_credentials_before_network() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let (home, root, _) = chat_fixture(&server).await?;
+    let route = crate::test_support::transport_default_auth_route_config();
+    assert!(AuthManager::chat_workspace_setup(home.path(), &[], true, true, &route).await.is_err());
+    let settings = home.path().join("chat-workspaces.json");
+    let mut config = json!({
+        "enabled": true, "owner": "user-1", "default": "personal",
+        "personal": "personal", "token_owner": "personal",
+    });
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    assert_eq!(AuthManager::chat_workspace_names(home.path()).await?, vec!["personal".to_string()]);
+    assert!(root.for_chat_workspace(codex_protocol::ThreadId::new(), None, None, false).await.is_err());
+    for (key, value) in [
+        ("token_owner", json!("business")),
+        ("business", json!("business")),
+        ("owner", serde_json::Value::Null),
+        ("auto_select", json!(["business"])),
+    ] {
+        let mut invalid = config.clone();
+        invalid[key] = value;
+        std::fs::write(&settings, serde_json::to_vec(&invalid)?)?;
+        assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
+    }
+    config["business"] = json!("business");
+    config["token_owner"] = serde_json::Value::Null;
+    std::fs::write(&settings, serde_json::to_vec(&config)?)?;
+    let file = home.path().join("chat-workspaces/personal/auth.json");
+    let mut mixed: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    mixed["personal_access_token"] = json!("at-fake");
+    for data in [
+        mixed,
+        json!({"personal_access_token": "not-a-pat"}),
+        json!({"personal_access_token": "at-fake", "OPENAI_API_KEY": "invalid"}),
+    ] {
+        std::fs::write(&file, serde_json::to_vec(&data)?)?;
+        assert!(AuthManager::chat_workspace_setup(home.path(), &[], true, false, &route).await.is_err());
+        assert!(root.for_chat_workspace(codex_protocol::ThreadId::new(), None, None, false).await.is_err());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
     Ok(())
 }

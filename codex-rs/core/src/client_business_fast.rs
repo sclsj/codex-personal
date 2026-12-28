@@ -28,7 +28,9 @@ impl ModelClient {
         };
         if !promotion_active(Utc::now())
             || !self.uses_codex_backend(Some(auth))
-            || auth.managed_account_session_id().is_none()
+            || (auth.managed_account_session_id().is_none()
+                && !(auth.is_personal_access_token_auth()
+                    && self.auth_manager().is_some_and(|manager| manager.has_chat_workspace())))
         {
             return configured;
         }

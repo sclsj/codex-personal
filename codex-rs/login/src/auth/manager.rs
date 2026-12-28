@@ -2391,6 +2391,15 @@ impl AuthManager {
             .await
             .ok()
             .flatten();
+        Self::from_loaded_auth_config(auth_config, enable_codex_api_key_env, allowed_auth_modes, managed_auth)
+    }
+
+    fn from_loaded_auth_config(
+        auth_config: AuthConfig,
+        enable_codex_api_key_env: bool,
+        allowed_auth_modes: Option<Vec<AuthMode>>,
+        managed_auth: Option<CodexAuth>,
+    ) -> Self {
         let AuthConfig {
             codex_home,
             auth_credentials_store_mode,
@@ -3152,24 +3161,27 @@ impl AuthManager {
             .clone();
         let allowed_login_methods = self.allowed_login_methods();
         let effective_chatgpt_workspaces = self.effective_chatgpt_workspaces();
-        let home = self.chat_credential_home()?;
-        let auth = load_auth(
-            &home,
-            self.enable_codex_api_key_env,
-            self.auth_credentials_store_mode,
-            Some(&allowed_login_methods),
-            effective_chatgpt_workspaces.as_deref(),
-            self.chatgpt_base_url.as_deref(),
-            self.keyring_backend_kind,
-            self.agent_identity_authapi_base_url.as_deref(),
-            &self.auth_route_config,
-            cached_auth,
-            allowed_auth_modes.as_deref(),
-        )
-        .await?;
-        if let Some(scope) = &self.chat_scope {
-            scope.validate(auth.as_ref().ok_or_else(|| std::io::Error::other("Chat login missing"))?)?;
-        }
+        let auth = if let Some(scope) = &self.chat_scope {
+            let auth = scope.load_file(&self.auth_route_config, cached_auth).await?;
+            if allowed_auth_modes.as_ref().is_some_and(|modes| !modes.contains(&auth.auth_mode())) {
+                return Err(std::io::Error::other("Chat credential mode is restricted"));
+            }
+            Some(auth)
+        } else {
+            load_auth(
+                &self.codex_home,
+                self.enable_codex_api_key_env,
+                self.auth_credentials_store_mode,
+                Some(&allowed_login_methods),
+                effective_chatgpt_workspaces.as_deref(),
+                self.chatgpt_base_url.as_deref(),
+                self.keyring_backend_kind,
+                self.agent_identity_authapi_base_url.as_deref(),
+                &self.auth_route_config,
+                cached_auth,
+                allowed_auth_modes.as_deref(),
+            ).await?
+        };
         Ok(auth.filter(|auth| {
             validate_auth_restrictions(
                 Some(&allowed_login_methods),
