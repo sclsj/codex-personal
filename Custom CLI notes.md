@@ -33,10 +33,10 @@ reaching that time restores your configured speed. The override never saves Fast
 
 ## Optional per-chat accounts and workspaces
 
-This backend feature is off by default. The desktop picker remains global and
-cannot select a chat yet. With this feature enabled, the server rejects global
-workspace changes. Use the running daemon's CLI or the RPC below. School has a
-separate home and needs no change.
+Per-chat accounts are off by default. The standard workspace switch changes
+the shared login. Once profiles are enabled, that switch is locked to protect
+the owner and the saved assignments. Use the Personal desktop profile picker,
+the running daemon's CLI, or the RPC below. School has a separate home.
 
 Each chat can use Personal, its paired Business workspace, or a named Business
 profile signed in with another account. Two different users in the same
@@ -119,8 +119,18 @@ reviewed JSON as `chat-workspaces.json` in the main Codex home and set
 `enabled` to `true` when ready. Preserve any custom allowlist and existing
 profile names. Changing the current login to a different workspace can
 invalidate the owner profile. Restore the original login before resuming
-its chats. Use the paired setup below for independently pinned Plus and
-Business profiles at the same time.
+its chats.
+
+For concurrent Plus and Business on one user, you can keep a verified Plus
+login as the current owner and give its Business workspace a separate
+ChatGPT access token. Use a name like `main-business` for that token and
+include it alongside all other named profiles in the setup preview. Check that
+the preview identifies `personal` as the owner profile and the intended
+Business workspace on the same user. A workspace switch can leave the ID
+token on the previous workspace until OAuth refresh. Do not enable profiles
+if setup rejects the credentials. Never edit the claims or copy a refresh
+token to resolve a mismatch. The paired setup below also works when both
+workspaces have independent logins.
 
 A token is bound to one user and workspace. Setup and selection verify it
 online with OpenAI's `whoami` endpoint. The app server also checks membership,

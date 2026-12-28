@@ -628,12 +628,12 @@ try {
   login(home, 'personal', generation.personal);
   const plusGrant = readFileSync(join(home, 'auth.json'), 'utf8');
   savePat(join(dir, 'main-business'), 'business');
-  const pair = JSON.parse(await previewOwner('main-business', 'studio'));
-  assert.equal(pair.owner_profile, 'personal');
-  assert.equal(pair.additional_business[0].user, pair.owner);
-  assert.notEqual(pair.additional_business[0].user, pair.additional_business[1].user);
-  assert.equal(pair.additional_business[0].account, pair.additional_business[1].account);
-  writeFileSync(settings, JSON.stringify({ ...pair, enabled: true }));
+  const ownerPair = JSON.parse(await previewOwner('main-business', 'studio'));
+  assert.equal(ownerPair.owner_profile, 'personal');
+  assert.equal(ownerPair.additional_business[0].user, ownerPair.owner);
+  assert.notEqual(ownerPair.additional_business[0].user, ownerPair.additional_business[1].user);
+  assert.equal(ownerPair.additional_business[0].account, ownerPair.additional_business[1].account);
+  writeFileSync(settings, JSON.stringify({ ...ownerPair, enabled: true }));
   await boot();
   const plusChat = await create('personal');
   const sameUserBusiness = await create('main-business');
