@@ -1,0 +1,30 @@
+name: Per-chat desktop accounts
+on:
+  workflow_dispatch:
+  push:
+    branches: ["auto-resume-usage-limit-*"]
+    paths: ["scripts/personal-desktop/**", ".github/workflows/personal-desktop.yml"]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/personal-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check profile routing with synthetic accounts
+        working-directory: scripts/personal-desktop
+        run: |
+          for file in *.cjs; do node --check "$file"; done
+          node --test chat-profiles.test.cjs
+      - name: Exercise the picker in Chrome
+        working-directory: scripts/personal-desktop
+        run: |
+          npm install --prefix "$RUNNER_TEMP/gui" --ignore-scripts --no-audit --no-fund react@18.3.1 react-dom@18.3.1 playwright-core@1.56.1
+          NODE_PATH="$RUNNER_TEMP/gui/node_modules" node --test picker.browser.cjs
