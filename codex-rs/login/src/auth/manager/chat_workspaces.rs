@@ -15,9 +15,9 @@ struct Settings {
     personal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business: Option<String>,
-    // An explicitly selected file PAT can serve as both owner and first profile.
+    // The daemon can own the first profile. Only its manager may rotate that grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    token_owner: Option<String>,
+    owner_profile: Option<String>,
     // The original pair is implicitly bound to the signed-in owner. Extra
     // accounts require an explicit owner so another login cannot inherit them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,7 +40,7 @@ struct BusinessProfile {
 struct Pin {
     workspace: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    owner_token: bool,
+    use_owner: bool,
     account: String,
     user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +71,7 @@ impl Settings {
     }
 
     fn validate(&self) -> io::Result<()> {
-        let valid_pair = match (&self.personal, &self.business, self.token_owner.as_deref()) {
+        let valid_pair = match (&self.personal, &self.business, self.owner_profile.as_deref()) {
             (Some(p), Some(b), None) => valid_id(p) && valid_id(b) && p != b,
             (Some(p), None, Some("personal")) => valid_id(p) && self.owner.is_some(),
             (None, Some(b), Some("business")) => valid_id(b) && self.owner.is_some(),
@@ -131,7 +131,7 @@ impl Settings {
         };
         Ok(Pin {
             workspace: name.to_owned(),
-            owner_token: self.token_owner.as_deref() == Some(name),
+            use_owner: self.owner_profile.as_deref() == Some(name),
             account: account.clone(),
             user,
             owner,
@@ -171,7 +171,6 @@ async fn load_chat_file(
     home: &Path,
     route: &AuthRouteConfig,
     cached: Option<&CodexAuth>,
-    require_pat: bool,
 ) -> io::Result<CodexAuth> {
     let file = read_optional::<AuthDotJson>(&home.join("auth.json")).await?
         .ok_or_else(|| denied("Missing dedicated chat workspace login"))?;
@@ -180,7 +179,7 @@ async fn load_chat_file(
             && file.personal_access_token.as_deref().is_some_and(|value| {
                 valid_id(value) && matches!(classify_codex_access_token(value), CodexAccessToken::PersonalAccessToken(_))
             }),
-        AuthMode::Chatgpt => !require_pat && file.auth_mode == Some(AuthMode::Chatgpt)
+        AuthMode::Chatgpt => file.auth_mode == Some(AuthMode::Chatgpt)
             && file.tokens.is_some() && file.last_refresh.is_some() && file.personal_access_token.is_none(),
         _ => false,
     };
@@ -205,10 +204,26 @@ impl Pin {
     }
 
     fn home(&self, root: &AuthManager) -> PathBuf {
-        if self.owner_token {
+        if self.use_owner {
             return root.codex_home.clone();
         }
         root.codex_home.join("chat-workspaces").join(&self.workspace)
+    }
+
+    async fn load(
+        &self,
+        root: &AuthManager,
+        route: &AuthRouteConfig,
+        cached: Option<&CodexAuth>,
+    ) -> io::Result<CodexAuth> {
+        if self.use_owner {
+            let owner = root.auth_cached().ok_or_else(|| denied("Chat owner unavailable"))?;
+            if matches!(&owner, CodexAuth::Chatgpt(_)) {
+                // Never create a second OAuth storage backend for the daemon login.
+                return Ok(owner);
+            }
+        }
+        load_chat_file(&self.home(root), route, cached).await
     }
 
     fn accepts_plan(&self, plan: Option<AccountPlanType>) -> bool {
@@ -244,7 +259,7 @@ impl Pin {
             }
             return Ok(());
         }
-        if self.owner_token || !matches!(auth, CodexAuth::Chatgpt(_)) {
+        if !matches!(auth, CodexAuth::Chatgpt(_)) {
             return Err(denied("Chat workspace requires an independent managed login"));
         }
         // Use the unprojected grant. A workspace switch can retain an older ID token.
@@ -295,7 +310,7 @@ impl ChatScope {
         let pin = self.pin()?;
         let root = self.root()?;
         root.check_chat_owner(&pin)?;
-        let auth = load_chat_file(&pin.home(&root), route, cached, pin.owner_token).await?;
+        let auth = pin.load(&root, route, cached).await?;
         self.validate(&auth)?;
         Ok(auth)
     }
@@ -308,6 +323,12 @@ impl ChatScope {
         // Recheck on reload, too. A copied owner grant would allow two
         // independent refresh paths to consume the same rotating credential.
         let owner = root.auth_cached().ok_or_else(|| denied("Chat owner unavailable"))?;
+        if pin.use_owner {
+            if !same_login(Some(&owner), Some(auth)) {
+                return Err(denied("Chat workspace owner login changed"));
+            }
+            return Ok(());
+        }
         if auth.is_personal_access_token_auth() || owner.is_personal_access_token_auth() {
             // A PAT has no refresh grant to rotate or share.
             return Ok(());
@@ -320,6 +341,13 @@ impl ChatScope {
             return Err(denied("Sign in independently. Do not copy the daemon login."));
         }
         Ok(())
+    }
+
+    pub(super) fn grant_owner(&self) -> io::Result<Option<Arc<AuthManager>>> {
+        if self.pin()?.use_owner {
+            return self.root().map(Some);
+        }
+        Ok(None)
     }
 
     pub(super) fn validate_refresh(&self, refreshed: &RefreshResponse) -> io::Result<()> {
@@ -367,8 +395,7 @@ impl AuthManager {
     fn check_chat_owner(&self, pin: &Pin) -> io::Result<()> {
         let owner = self.auth_cached().ok_or_else(|| denied("Sign in to the chat workspace owner first"))?;
         if !matches!(&owner, CodexAuth::Chatgpt(_) | CodexAuth::PersonalAccessToken(_))
-            || (pin.owner_token && (!owner.is_personal_access_token_auth()
-                || owner.get_account_id().as_ref() != Some(&pin.account)))
+            || (pin.use_owner && owner.get_account_id().as_ref() != Some(&pin.account))
             || owner.get_chatgpt_user_id().as_deref() != Some(pin.owner())
             || !self.allowed_login_methods().contains(&ForcedLoginMethod::Chatgpt)
         {
@@ -396,7 +423,7 @@ impl AuthManager {
         home: &Path,
         names: &[String],
         auto_select: bool,
-        token_owner: bool,
+        current_owner: bool,
         route: &AuthRouteConfig,
     ) -> io::Result<String> {
         for name in names {
@@ -407,32 +434,32 @@ impl AuthManager {
             default: String::new(),
             personal: None,
             business: None,
-            token_owner: None,
+            owner_profile: None,
             owner: None,
             additional_business: Vec::new(),
             auto_select: Vec::new(),
         };
         let mut grants = HashSet::new();
         let mut logins = HashSet::new();
-        let primary: &[&str] = if token_owner { &["owner"] } else { &["personal", "business"] };
+        let primary: &[&str] = if current_owner { &["owner"] } else { &["personal", "business"] };
         for name in primary.iter().copied().chain(names.iter().map(String::as_str)) {
-            let is_owner = token_owner && settings.owner.is_none();
+            let is_owner = current_owner && settings.owner.is_none();
             let path = if is_owner { home.to_owned() } else { home.join("chat-workspaces").join(name) };
-            let auth = load_chat_file(&path, route, None, is_owner).await?;
+            let auth = load_chat_file(&path, route, None).await?;
             let name = if is_owner {
                 let alias = if auth.account_plan_type() == Some(AccountPlanType::Plus) {
                     "personal"
                 } else {
                     "business"
                 };
-                settings.token_owner = Some(alias.to_owned());
+                settings.owner_profile = Some(alias.to_owned());
                 alias
             } else {
                 name
             };
             let pin = Pin {
                 workspace: name.to_owned(),
-                owner_token: is_owner,
+                use_owner: is_owner,
                 account: auth.get_account_id().unwrap_or_default(),
                 user: auth.get_chatgpt_user_id().unwrap_or_default(),
                 owner: None,
@@ -588,7 +615,7 @@ impl AuthManager {
         pin: &Pin,
     ) -> io::Result<Arc<Self>> {
         self.check_chat_owner(pin)?;
-        let auth = load_chat_file(&pin.home(self), &self.auth_route_config, None, pin.owner_token).await?;
+        let auth = pin.load(self, &self.auth_route_config, None).await?;
         pin.validate(&auth)?;
         let mut manager = Self::from_loaded_auth_config(
             AuthConfig {

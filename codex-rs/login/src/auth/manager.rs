@@ -3586,6 +3586,29 @@ impl AuthManager {
     ) -> Result<(), RefreshTokenError> {
         tracing::info!("Refreshing token");
 
+        if let Some(scope) = &self.chat_scope
+            && let Some(owner) = scope.grant_owner()?
+        {
+            // Serialize with the daemon itself. No second grant, independent
+            // refresh transaction or write to the daemon credential file.
+            let expected = self.auth_cached().ok_or_else(|| std::io::Error::other("Chat owner unavailable"))?;
+            let _guard = owner.refresh_lock.acquire().await.map_err(std::io::Error::other)?;
+            if Self::auths_equal_for_refresh(owner.auth_cached().as_ref(), Some(&expected))
+                && matches!(&expected, CodexAuth::Chatgpt(_))
+            {
+                match owner.reload_if_account_id_matches(expected.get_account_id().as_deref()).await? {
+                    ReloadOutcome::ReloadedNoChange => {
+                        scope.validate(&expected)?;
+                        owner.refresh_at_authority(reason, Some(scope)).await?;
+                    }
+                    ReloadOutcome::ReloadedChanged => {}
+                    ReloadOutcome::Skipped => return Err(std::io::Error::other("Chat owner changed").into()),
+                }
+            }
+            self.reload_inner().await?;
+            return Ok(());
+        }
+
         // Re-read after acquiring the shared grant lock. A different chat may
         // have completed rotation while this one was waiting for the issuer.
         let _rotation = if let Some(scope) = &self.chat_scope {
@@ -3599,6 +3622,14 @@ impl AuthManager {
         } else {
             None
         };
+        self.refresh_at_authority(reason, self.chat_scope.as_ref()).await
+    }
+
+    async fn refresh_at_authority(
+        &self,
+        reason: RefreshReason,
+        validating_scope: Option<&chat_workspaces::ChatScope>,
+    ) -> Result<(), RefreshTokenError> {
         let attempted_auth = self.auth_cached();
         if let Some(error) = attempted_auth
             .as_ref()
@@ -3622,6 +3653,7 @@ impl AuthManager {
                         chatgpt_auth,
                         token_data,
                         reason,
+                        validating_scope,
                     ))
                     .await
                 }
@@ -3685,6 +3717,12 @@ impl AuthManager {
     }
 
     fn ensure_logout_allowed(&self) -> std::io::Result<()> {
+        if self.has_chat_workspace() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Only the credential owner may sign out of a chat profile",
+            ));
+        }
         if self.workload_identity_selected {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -3798,6 +3836,7 @@ impl AuthManager {
         auth: &ChatgptAuth,
         tokens: TokenData,
         reason: RefreshReason,
+        validating_scope: Option<&chat_workspaces::ChatScope>,
     ) -> Result<(), RefreshTokenError> {
         let endpoint = refresh_token_endpoint(tokens.oauth_provenance.as_ref());
         let client_id = tokens
@@ -3820,7 +3859,7 @@ impl AuthManager {
             )
             .await?;
 
-            if let Some(scope) = &self.chat_scope {
+            if let Some(scope) = validating_scope {
                 // Never commit a rotated token until both identity claims match.
                 scope.validate_refresh(&refresh_response)
                     .map_err(|_| permanent_external_auth_error(

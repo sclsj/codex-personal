@@ -767,21 +767,24 @@ async fn chat_auto_selection_requires_verified_usage_and_preserves_manual_choice
 
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn token_owner_requires_a_pat_and_rejects_ambiguous_credentials_before_network() -> anyhow::Result<()> {
+async fn chat_owner_rejects_ambiguous_credentials_before_network() -> anyhow::Result<()> {
     let server = MockServer::start().await;
     let (home, root, _) = chat_fixture(&server).await?;
     let route = crate::test_support::transport_default_auth_route_config();
-    assert!(AuthManager::chat_workspace_setup(home.path(), &[], true, true, &route).await.is_err());
+    let preview = AuthManager::chat_workspace_setup(home.path(), &[], true, true, &route).await?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&preview)?["owner_profile"], "personal");
     let settings = home.path().join("chat-workspaces.json");
     let mut config = json!({
         "enabled": true, "owner": "user-1", "default": "personal",
-        "personal": "personal", "token_owner": "personal",
+        "personal": "personal", "owner_profile": "personal",
     });
     std::fs::write(&settings, serde_json::to_vec(&config)?)?;
     assert_eq!(AuthManager::chat_workspace_names(home.path()).await?, vec!["personal".to_string()]);
-    assert!(root.for_chat_workspace(codex_protocol::ThreadId::new(), None, None, false).await.is_err());
+    let scoped = root.for_chat_workspace(codex_protocol::ThreadId::new(), None, None, false).await?.unwrap();
+    assert!(scoped.logout().await.is_err());
+    assert!(root.auth_cached().is_some());
     for (key, value) in [
-        ("token_owner", json!("business")),
+        ("owner_profile", json!("business")),
         ("business", json!("business")),
         ("owner", serde_json::Value::Null),
         ("auto_select", json!(["business"])),
@@ -792,7 +795,7 @@ async fn token_owner_requires_a_pat_and_rejects_ambiguous_credentials_before_net
         assert!(AuthManager::chat_workspace_names(home.path()).await.is_err());
     }
     config["business"] = json!("business");
-    config["token_owner"] = serde_json::Value::Null;
+    config["owner_profile"] = serde_json::Value::Null;
     std::fs::write(&settings, serde_json::to_vec(&config)?)?;
     let file = home.path().join("chat-workspaces/personal/auth.json");
     let mut mixed: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
@@ -807,5 +810,48 @@ async fn token_owner_requires_a_pat_and_rejects_ambiguous_credentials_before_net
         assert!(root.for_chat_workspace(codex_protocol::ThreadId::new(), None, None, false).await.is_err());
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn chat_owner_is_the_only_rotator_and_validates_the_issuer_response() -> anyhow::Result<()> {
+    use codex_protocol::ThreadId;
+
+    let server = MockServer::start().await;
+    let (home, root) = workspace_grant(&server, "business", "business").await?;
+    let route = crate::test_support::transport_default_auth_route_config();
+    let preview = AuthManager::chat_workspace_setup(home.path(), &[], false, true, &route).await?;
+    let mut settings: serde_json::Value = serde_json::from_str(&preview)?;
+    assert_eq!(settings["owner_profile"], "business");
+    assert!(settings.get("personal").is_none());
+    settings["enabled"] = json!(true);
+    std::fs::write(home.path().join("chat-workspaces.json"), serde_json::to_vec(&settings)?)?;
+    let left = root.for_chat_workspace(ThreadId::new(), None, None, true).await?.unwrap();
+    let right = root.for_chat_workspace(ThreadId::new(), None, None, true).await?.unwrap();
+    rotation(&server, "business", "business", 1).await;
+    let expected = root.auth_cached().unwrap();
+    let (a, b, c) = tokio::join!(
+        left.refresh_token_if_unchanged(&expected),
+        right.refresh_token_if_unchanged(&expected),
+        root.refresh_token_if_unchanged(&expected),
+    );
+    a?;
+    b?;
+    c?;
+    for manager in [&root, &left, &right] {
+        assert_eq!(manager.auth_cached().unwrap().get_token_data()?.refresh_token, "business-1");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let unchanged = std::fs::read(home.path().join("auth.json"))?;
+    Mock::given(method("POST")).and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(json!({"refresh_token": "business-1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": token("business", "wrong-user", "team"),
+            "refresh_token": "must-not-save",
+        }))).expect(1).mount(&server).await;
+    assert!(left.refresh_token().await.is_err());
+    assert_eq!(std::fs::read(home.path().join("auth.json"))?, unchanged);
+    assert!(!home.path().join("chat-workspaces/business/auth.json").exists());
     Ok(())
 }

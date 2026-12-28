@@ -667,9 +667,9 @@ enum AppServerSubcommand {
         /// Include all listed profiles in automatic selection for new chats.
         #[arg(long, requires = "setup")]
         auto_select: bool,
-        /// Use the home file's access token as the first profile, omitting the paired logins.
+        /// Use the current file login as the first profile, omitting the paired logins.
         #[arg(long, requires = "setup")]
-        token_owner: bool,
+        current_owner: bool,
     },
 
     /// Manage the local app-server daemon.
@@ -1552,7 +1552,7 @@ async fn dispatch_cli(
                         }
                     }
                 },
-                Some(AppServerSubcommand::Workspaces { setup, auto_select, token_owner }) => {
+                Some(AppServerSubcommand::Workspaces { setup, auto_select, current_owner }) => {
                     let home = find_codex_home()?;
                     if let Some(names) = setup {
                         let overrides = root_config_overrides.parse_overrides().map_err(anyhow::Error::msg)?;
@@ -1561,7 +1561,7 @@ async fn dispatch_cli(
                             anyhow::bail!("ChatGPT login is restricted");
                         }
                         let preview = AuthManager::chat_workspace_setup(
-                            &home, &names, auto_select, token_owner, &config.auth_route_config(),
+                            &home, &names, auto_select, current_owner, &config.auth_route_config(),
                         ).await?;
                         println!("{preview}");
                     } else {
