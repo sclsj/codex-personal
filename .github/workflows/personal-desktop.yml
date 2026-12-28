@@ -28,3 +28,9 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/gui" --ignore-scripts --no-audit --no-fund react@18.3.1 react-dom@18.3.1 playwright-core@1.56.1
           NODE_PATH="$RUNNER_TEMP/gui/node_modules" node --test picker.browser.cjs
+      - name: Verify the Electron session preload and IPC boundary
+        working-directory: scripts/personal-desktop
+        run: |
+          npm install --prefix "$RUNNER_TEMP/electron" --no-audit --no-fund electron@40.0.0
+          mkdir -p "$RUNNER_TEMP/isolated"
+          HOME="$RUNNER_TEMP/isolated" timeout 50s xvfb-run -a "$RUNNER_TEMP/electron/node_modules/.bin/electron" --no-sandbox --disable-gpu "$PWD/picker.electron.cjs"
