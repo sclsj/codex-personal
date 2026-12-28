@@ -82,7 +82,56 @@ that one trial directory. Use `~/.codex-chat-trial` itself for the trial owner.
 CODEX_HOME="$HOME/.codex-chat-trial/chat-workspaces/studio" /path/to/unpacked/bin/codex -c 'cli_auth_credentials_store="file"' login
 ```
 
-### Setup when deploying
+### Use the current account plus one or more Business tokens
+
+Use the patched executable as `codex`. With `--current-owner`, the daemon's
+existing file login becomes the first profile. This can be a browser login or
+a ChatGPT personal access token. Its verified plan determines whether its name
+is `personal` (Plus) or `business` (Business or Team). The daemon remains the
+only process responsible for its OAuth refresh. The other profiles can use
+browser logins or tokens, including different users in the same organization.
+This setup needs no paired Personal and Business sign-ins.
+
+To add a new profile named `studio`, run the following in a private terminal.
+The hidden prompt takes a ChatGPT personal access token. Keep secrets out of
+chat, shell history, command arguments and settings. Use a new directory for
+each account. The command stops if the profile directory already exists.
+
+```sh
+(
+  set -e
+  umask 077
+  home="${CODEX_HOME:-$HOME/.codex}"
+  folder="$home/chat-workspaces/studio"
+  mkdir -p "$home/chat-workspaces"
+  mkdir "$folder"
+  python3 -c 'import getpass, warnings; warnings.simplefilter("error", getpass.GetPassWarning); print(getpass.getpass("ChatGPT access token: "))' |
+    CODEX_HOME="$folder" codex -c 'cli_auth_credentials_store="file"' login --with-access-token
+  codex app-server workspaces --current-owner --auto-select --setup studio
+)
+```
+
+The last command previews a disabled configuration. For another account,
+change the directory name and include **all** additional aliases in the
+preview, e.g. `--setup studio office`. Check the returned `owner_profile`,
+user and workspace IDs, default, and automatic selection list. Save the
+reviewed JSON as `chat-workspaces.json` in the main Codex home and set
+`enabled` to `true` when ready. Preserve any custom allowlist and existing
+profile names. Changing the current login to a different workspace can
+invalidate the owner profile. Restore the original login before resuming
+its chats. Use the paired setup below for independently pinned Plus and
+Business profiles at the same time.
+
+A token is bound to one user and workspace. Setup and selection verify it
+online with OpenAI's `whoami` endpoint. The app server also checks membership,
+plan and routing before using the profile. Tokens have no OAuth refresh grant.
+To replace a revoked token, repeat the hidden login pipeline for its existing
+directory, then reselect the profile with `codex app-server workspace CHAT_UUID studio`.
+A model request paused on a token rejection can resume on a verified replacement
+or another explicitly selected account. Reselecting the unchanged token does
+not trigger a retry. Never copy or link a rotating OAuth grant.
+
+### Paired Personal and Business setup
 
 Use the patched executable as `codex`. Keep the existing daemon owner login in
 the main Codex home. Existing two-workspace settings and saved chats still
@@ -111,10 +160,10 @@ For `personal`, choose Plus. For `business`, choose the paired Business
 workspace on the same user as Personal and the main daemon. For each remaining
 name, sign in to the intended account and choose its Business workspace.
 Never copy or link a credential file or run a second server against these
-directories. Each sign-in needs a separate refresh grant.
+directories. Each browser sign-in needs a separate refresh grant.
 
-The preview reads the dedicated file logins locally, checks their identity and
-plan claims, and prints a disabled configuration without tokens. It leaves the
+The preview checks OAuth identity and plan claims locally and verifies any
+access tokens online. It prints a disabled configuration without secrets. It leaves the
 running server and settings untouched. With four extra accounts use, for example,
 `codex app-server workspaces --setup studio office east west`. With only the
 original pair use `codex app-server workspaces --setup`.

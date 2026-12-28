@@ -585,9 +585,46 @@ try {
   await stop();
   console.log('PASS verified token selection, denied destinations, original quota turn and same-profile token replacement');
 
+  // Existing managed Business login and a different token user in that very
+  // same workspace. Exercise the actual stdin login instead of seeding a file.
+  login(home, 'business', generation.business);
+  const managedOwner = readFileSync(join(home, 'auth.json'), 'utf8');
+  const studioHome = join(dir, 'studio');
+  rmSync(join(studioHome, 'auth.json'));
+  await new Promise((resolve, reject) => {
+    const loginProcess = spawn(binary, ['-c', 'cli_auth_credentials_store="file"', 'login', '--with-access-token'],
+      { cwd: work, env: { ...env, CODEX_HOME: studioHome }, stdio: ['pipe', 'ignore', 'inherit'] });
+    loginProcess.once('error', reject);
+    loginProcess.once('close', code => code === 0 ? resolve() : reject(new Error('PAT login failed')));
+    loginProcess.stdin.end(pat('studio') + '\n');
+  });
+  const sameOrg = JSON.parse(await previewOwner('studio'));
+  assert.deepEqual(sameOrg.auto_select, ['business', 'studio']);
+  assert.equal(sameOrg.additional_business[0].account, sameOrg.business);
+  assert.notEqual(sameOrg.additional_business[0].user, sameOrg.owner);
+  assert(!JSON.stringify(sameOrg).includes('at-fixture'));
+  writeFileSync(settings, JSON.stringify({ ...sameOrg, enabled: true }));
+  usage.business = [5, 10];
+  await boot();
+  const ownerChat = await create('business');
+  const colleague = await create();
+  assert.equal(await cli(colleague), 'studio');
+  await done(await turn(ownerChat, 'MANAGEDOWNER'));
+  await done(await turn(colleague, 'TOKENUSER'));
+  assert.deepEqual(route('MANAGEDOWNER'), ['business']);
+  assert.deepEqual(route('TOKENUSER'), ['studio']);
+  assert.equal((await select(ownerChat, 'studio')).changed, true);
+  assert.equal((await select(colleague, 'business')).changed, true);
+  await done(await turn(ownerChat, 'MOVEDTOTOKEN'));
+  await done(await turn(colleague, 'MOVEDTOOWNER'));
+  assert.deepEqual(route('MOVEDTOTOKEN'), ['studio']);
+  assert.deepEqual(route('MOVEDTOOWNER'), ['business']);
+  await stop();
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), managedOwner);
+  console.log('PASS existing Business OAuth owner plus same-organization PAT login via stdin, both switch directions');
+
   // Only PAT files, including two memberships in the same organization.
   savePat(home, 'business');
-  savePat(join(dir, 'studio'), 'studio');
   const single = JSON.parse(await previewOwner());
   assert.deepEqual(single.auto_select, ['business']);
   const only = JSON.parse(await previewOwner('studio', 'office'));
