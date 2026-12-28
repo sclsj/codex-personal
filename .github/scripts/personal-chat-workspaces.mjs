@@ -81,10 +81,33 @@ function finish(res, id) {
   } });
   res.end();
 }
+// Opaque PATs have no JWT claims or refresh grant. Only whoami can identify them.
+const pats = new Map();
+const pat = (name, version = 1) => 'at-fixture-' + name + '-' + version;
+function savePat(folder, name, version = 1) {
+  mkdirSync(folder, { recursive: true });
+  pats.set(pat(name, version), name);
+  writeFileSync(join(folder, 'auth.json'), JSON.stringify({ personal_access_token: pat(name, version) }));
+}
+let patFault;
 const backend = createServer(async (req, res) => {
   try {
     const path = req.url.split('?')[0];
-    const a = accounts.find(name => req.headers.authorization === 'Bearer ' + token(name, generation[name]));
+    const bearer = req.headers.authorization?.replace(/^Bearer /, '');
+    const patName = pats.get(bearer);
+    const a = patName ?? accounts.find(name => bearer === token(name, generation[name]))
+      ?? (bearer === token('personal', 'owner') ? 'personal' : undefined);
+    if (path.endsWith('/v1/user-auth-credential/whoami')) {
+      assert.equal(req.method, 'GET');
+      if (!patName || (a === 'studio' && patFault === 'revoked')) return send(res, 401, {});
+      const fault = a === 'studio' ? patFault : undefined;
+      return send(res, 200, {
+        chatgpt_account_id: fault === 'account' ? 'other' : accountId(a),
+        chatgpt_user_id: fault === 'user' ? 'other' : extra[a]?.user ?? 'fixture-user',
+        chatgpt_plan_type: fault === 'plan' ? 'plus' : a === 'personal' ? 'plus' : 'team',
+        chatgpt_account_is_fedramp: fault === 'restricted',
+      });
+    }
     if (path.endsWith('/wham/usage') || path.endsWith('/api/codex/usage')) {
       if (!a) return send(res, 401, {});
       assert.equal(req.method, 'GET');
@@ -156,8 +179,13 @@ const backend = createServer(async (req, res) => {
     attempts.push({ account: a, input: body.input });
     history.set(label, attempts);
     console.log(label, attempts.length, a);
-    assert.equal(req.headers.authorization, 'Bearer ' + token(a, generation[a]), 'unexpected credential');
-    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE'].includes(label) && attempts.length === 1) {
+    const expected = patName ? pat(a, label === 'PATREPLACE' && attempts.length === 2 ? 2 : 1)
+      : label === 'PATMOVE' && a === 'personal' ? token('personal', 'owner') : token(a, generation[a]);
+    assert.equal(req.headers.authorization, 'Bearer ' + expected, 'unexpected credential');
+    if (label === 'PATREPLACE' && attempts.length === 1) {
+      return send(res, 401, { error: { code: 'invalid_token', message: 'revoked fixture' } });
+    }
+    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK'].includes(label) && attempts.length === 1) {
       res.setHeader('x-codex-active-limit', 'codex');
       return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
@@ -215,7 +243,7 @@ writeFileSync(join(home, 'config.toml'), [
   'supports_websockets = false', 'request_max_retries = 0', 'stream_max_retries = 0',
 ].join('\n'));
 const env = { HOME: home, CODEX_HOME: home, PATH: process.env.PATH, TMPDIR: '/tmp',
-  SHELL: '/bin/sh', RUST_LOG: 'warn', NO_COLOR: '1', CODEX_REFRESH_TOKEN_URL_OVERRIDE: base + '/oauth/token' };
+  CODEX_AUTHAPI_BASE_URL: base, SHELL: '/bin/sh', RUST_LOG: 'warn', NO_COLOR: '1', CODEX_REFRESH_TOKEN_URL_OVERRIDE: base + '/oauth/token' };
 let child, ws, diagnostics = '', sequence = 0;
 const messages = [];
 const relay = net.createServer(client => {
@@ -502,6 +530,93 @@ try {
   assert.equal(history.size, beforeTrial);
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
   console.log('PASS isolated local trial using only ephemeral chats and no model prompt');
+
+  // The existing OAuth owner is the first profile. No copy of its grant
+  // exists under chat-workspaces, even during quota and authentication waits.
+  savePat(join(dir, 'studio'), 'studio');
+  savePat(join(dir, 'office'), 'office');
+  const mixed = JSON.parse(await appServer('workspaces', '--auto-select', '--setup', 'studio', 'office'));
+  assert.deepEqual(mixed.auto_select, ['personal', 'business', 'studio', 'office']);
+  assert(!JSON.stringify(mixed).includes('at-fixture'));
+  const previewOwner = (...aliases) => appServer('workspaces', '--current-owner', '--auto-select', '--setup', ...aliases);
+  const current = JSON.parse(await previewOwner('studio', 'office'));
+  assert.deepEqual(current.auto_select, ['personal', 'studio', 'office']);
+  assert.equal(current.owner_profile, 'personal');
+  assert.equal(current.enabled, false);
+  assert.equal(current.business, undefined);
+  assert(!JSON.stringify(current).includes('at-fixture'));
+  writeFileSync(settings, JSON.stringify({ ...current, enabled: true }));
+  usage.personal = [40, 55];
+  usage.studio = [1, 2];
+  usage.office = [60, 10];
+  await boot();
+  const patChat = await create();
+  assert.equal(await cli(patChat), 'studio');
+  const toPat = await create('personal');
+  const pending = await turn(toPat, 'PATMOVE');
+  await paused(pending);
+  const pinned = join(dir, 'threads', toPat + '.json');
+  const unchanged = readFileSync(pinned, 'utf8');
+  for (patFault of ['user', 'account', 'plan', 'restricted', 'revoked']) {
+    await assert.rejects(select(toPat, 'studio'), /workspace|credential|token/i);
+    assert.equal(readFileSync(pinned, 'utf8'), unchanged);
+    assert.equal((await select(toPat)).workspace, 'personal');
+    assert.deepEqual(route('PATMOVE'), ['personal']);
+  }
+  assert.equal(await cli(await create()), 'personal', 'revoked token should be ineligible');
+  patFault = undefined;
+  rejectBusiness = 'denied';
+  await assert.rejects(select(toPat, 'studio'), /workspace/i);
+  rejectBusiness = undefined;
+  await select(toPat, 'studio');
+  await done(pending);
+  assert.deepEqual(route('PATMOVE'), ['personal', 'studio']);
+  assert(!readFileSync(pinned, 'utf8').includes('at-fixture'));
+  const replace = await turn(patChat, 'PATREPLACE');
+  await paused(replace, 'Chat paused');
+  assert.equal((await select(patChat, 'studio')).changed, false);
+  await done(await turn(await create('office'), 'PATHEALTHY'));
+  assert.deepEqual(route('PATREPLACE'), ['studio']);
+  savePat(join(dir, 'studio'), 'studio', 2);
+  assert.equal((await select(patChat, 'studio')).changed, true);
+  await done(replace);
+  assert.deepEqual(route('PATREPLACE'), ['studio', 'studio']);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), globalLogin);
+  await stop();
+  console.log('PASS verified token selection, denied destinations, original quota turn and same-profile token replacement');
+
+  // Only PAT files, including two memberships in the same organization.
+  savePat(home, 'business');
+  savePat(join(dir, 'studio'), 'studio');
+  const single = JSON.parse(await previewOwner());
+  assert.deepEqual(single.auto_select, ['business']);
+  const only = JSON.parse(await previewOwner('studio', 'office'));
+  assert.deepEqual(only.auto_select, ['business', 'studio', 'office']);
+  assert.equal(only.owner_profile, 'business');
+  assert.equal(only.personal, undefined);
+  assert.equal(only.additional_business[0].account, only.business);
+  assert.notEqual(only.additional_business[0].user, only.owner);
+  writeFileSync(settings, JSON.stringify({ ...only, enabled: true }));
+  usage.business = [5, 10];
+  await boot();
+  assert.deepEqual((await appServer('workspaces')).split('\n'), only.auto_select);
+  const primary = await create('business');
+  const pendingBack = await turn(primary, 'PATBACK');
+  await paused(pendingBack);
+  const second = await create();
+  assert.equal(await cli(second), 'studio');
+  await done(await turn(second, 'PATSECOND'));
+  await select(primary, 'studio');
+  await done(pendingBack);
+  assert.deepEqual(route('PATBACK'), ['business', 'studio']);
+  await stop();
+  await boot();
+  await call('thread/resume', { threadId: primary, excludeTurns: true });
+  assert.equal(await cli(primary), 'studio');
+  await done(await turn(primary, 'PATRESTORE'));
+  assert.deepEqual(route('PATRESTORE'), ['studio']);
+  await stop();
+  console.log('PASS PAT-only daemon, same organization with two users and saved chat identity after restart');
   if (fail) throw fail;
 } catch (error) {
   console.error(error, diagnostics);
