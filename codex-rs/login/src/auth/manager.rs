@@ -2740,7 +2740,7 @@ impl AuthManager {
 
         let auth = self.auth_cached()?;
         if let Some(reason) = Self::proactive_refresh_reason(&auth)
-            && let Err(err) = self.refresh_token_with_reason(reason, Some(&auth)).await
+            && let Err(err) = Box::pin(self.refresh_token_with_reason(reason, Some(&auth))).await
         {
             tracing::error!("Failed to refresh token: {}", err);
             return Some(auth);
@@ -3162,7 +3162,8 @@ impl AuthManager {
         let allowed_login_methods = self.allowed_login_methods();
         let effective_chatgpt_workspaces = self.effective_chatgpt_workspaces();
         let auth = if let Some(scope) = &self.chat_scope {
-            let auth = scope.load_file(&self.auth_route_config, cached_auth).await?;
+            // Keep profile hydration out of the layout of every client auth future.
+            let auth = Box::pin(scope.load_file(&self.auth_route_config, cached_auth)).await?;
             if allowed_auth_modes.as_ref().is_some_and(|modes| !modes.contains(&auth.auth_mode())) {
                 return Err(std::io::Error::other("Chat credential mode is restricted"));
             }
@@ -3596,16 +3597,17 @@ impl AuthManager {
             if Self::auths_equal_for_refresh(owner.auth_cached().as_ref(), Some(&expected))
                 && matches!(&expected, CodexAuth::Chatgpt(_))
             {
-                match owner.reload_if_account_id_matches(expected.get_account_id().as_deref()).await? {
+                let account = expected.get_account_id();
+                match Box::pin(owner.reload_if_account_id_matches(account.as_deref())).await? {
                     ReloadOutcome::ReloadedNoChange => {
                         scope.validate(&expected)?;
-                        owner.refresh_at_authority(reason, Some(scope)).await?;
+                        Box::pin(owner.refresh_at_authority(reason, Some(scope))).await?;
                     }
                     ReloadOutcome::ReloadedChanged => {}
                     ReloadOutcome::Skipped => return Err(std::io::Error::other("Chat owner changed").into()),
                 }
             }
-            self.reload_inner().await?;
+            Box::pin(self.reload_inner()).await?;
             return Ok(());
         }
 
@@ -3622,7 +3624,7 @@ impl AuthManager {
         } else {
             None
         };
-        self.refresh_at_authority(reason, self.chat_scope.as_ref()).await
+        Box::pin(self.refresh_at_authority(reason, self.chat_scope.as_ref())).await
     }
 
     async fn refresh_at_authority(

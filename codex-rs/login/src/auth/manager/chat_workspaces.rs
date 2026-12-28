@@ -615,7 +615,7 @@ impl AuthManager {
         pin: &Pin,
     ) -> io::Result<Arc<Self>> {
         self.check_chat_owner(pin)?;
-        let auth = pin.load(self, &self.auth_route_config, None).await?;
+        let auth = Box::pin(pin.load(self, &self.auth_route_config, None)).await?;
         pin.validate(&auth)?;
         let mut manager = Self::from_loaded_auth_config(
             AuthConfig {
