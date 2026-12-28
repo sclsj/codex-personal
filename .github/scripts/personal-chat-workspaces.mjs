@@ -185,7 +185,7 @@ const backend = createServer(async (req, res) => {
     if (label === 'PATREPLACE' && attempts.length === 1) {
       return send(res, 401, { error: { code: 'invalid_token', message: 'revoked fixture' } });
     }
-    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK'].includes(label) && attempts.length === 1) {
+    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK', 'PAIRWAIT'].includes(label) && attempts.length === 1) {
       res.setHeader('x-codex-active-limit', 'codex');
       return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
@@ -622,6 +622,40 @@ try {
   await stop();
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), managedOwner);
   console.log('PASS existing Business OAuth owner plus same-organization PAT login via stdin, both switch directions');
+
+  // One user's Plus login and Business token, alongside a different
+  // token holder in the same organization. No exchange on the global login.
+  login(home, 'personal', generation.personal);
+  const plusGrant = readFileSync(join(home, 'auth.json'), 'utf8');
+  savePat(join(dir, 'main-business'), 'business');
+  const pair = JSON.parse(await previewOwner('main-business', 'studio'));
+  assert.equal(pair.owner_profile, 'personal');
+  assert.equal(pair.additional_business[0].user, pair.owner);
+  assert.notEqual(pair.additional_business[0].user, pair.additional_business[1].user);
+  assert.equal(pair.additional_business[0].account, pair.additional_business[1].account);
+  writeFileSync(settings, JSON.stringify({ ...pair, enabled: true }));
+  await boot();
+  const plusChat = await create('personal');
+  const sameUserBusiness = await create('main-business');
+  const otherUserBusiness = await create('studio');
+  const plusWait = await turn(plusChat, 'PAIRWAIT');
+  await paused(plusWait);
+  await done(await turn(sameUserBusiness, 'PAIRBUSINESS'));
+  await done(await turn(otherUserBusiness, 'PAIRCOLLEAGUE'));
+  assert.deepEqual(route('PAIRWAIT'), ['personal']);
+  assert.deepEqual(route('PAIRBUSINESS'), ['business']);
+  assert.deepEqual(route('PAIRCOLLEAGUE'), ['studio']);
+  assert.equal((await select(plusChat, 'main-business')).changed, true);
+  await done(plusWait);
+  assert.deepEqual(route('PAIRWAIT'), ['personal', 'business']);
+  await select(plusChat, 'personal');
+  await done(await turn(plusChat, 'PAIRRETURN'));
+  assert.deepEqual(route('PAIRRETURN'), ['personal']);
+  assert.equal(await cli(sameUserBusiness), 'main-business');
+  assert.equal(await cli(otherUserBusiness), 'studio');
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), plusGrant);
+  await stop();
+  console.log('PASS Plus owner and same-user Business token, isolated same-org peer and original quota turn');
 
   // Only PAT files, including two memberships in the same organization.
   savePat(home, 'business');
