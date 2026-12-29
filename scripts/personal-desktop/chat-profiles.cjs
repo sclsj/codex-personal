@@ -29,7 +29,7 @@ function profiles(config) {
     entries.push({ name: p.name, account: p.account, user: p.user });
   }
   const names = new Set(entries.map(p => p.name));
-  if (entries.length !== names.size || !names.has(config.default) ||
+  if (entries.length !== names.size || !names.has(config.default) || (config.owner_profile && !names.has(config.owner_profile)) ||
       typeof config.enabled !== "boolean" || !(config.auto_select ?? []).every(n => names.has(n))) throw Error();
   const seen = new Set();
   for (const { account, user } of entries) {
@@ -54,6 +54,28 @@ function usage(payload, profile, now = Date.now()) {
   return result.length ? result : null;
 }
 
+// Separate the picker's display values from permission to use another profile's included allowance.
+function reading(payload, profile, now = Date.now()) {
+  const windows = usage(payload, profile, now);
+  if (!windows) return null;
+  const limits = payload.rate_limit;
+  const spend = payload.spend_control;
+  const available = limits.allowed === true && limits.limit_reached !== true && !payload.rate_limit_reached_type &&
+    spend?.reached !== true && (spend?.individual_limit == null || spend.individual_limit.remaining_percent > 0) &&
+    [limits.primary_window, limits.secondary_window].every(w => !w || w.used_percent < 100);
+  const denied = limits.allowed === false || limits.limit_reached === true || !!payload.rate_limit_reached_type ||
+    spend?.reached === true || spend?.individual_limit?.remaining_percent <= 0;
+  const used = [limits.primary_window, limits.secondary_window].filter(Boolean).map(w => Math.trunc(w.used_percent)).sort((a,b) => b-a);
+  return { windows, available, denied: denied || used[0] >= 100, score: [used[0], used[1] ?? 0] };
+}
+
+// Use the daemon's peak-window, second-window, configured-order comparison. Auto only moves a loaded chat on an explicit click.
+function preferredProfile(names, entries, now = Date.now()) {
+  const candidates = names.map(name => entries.find(entry => entry?.name === name)).filter(entry => entry?.available && entry.until > now);
+  candidates.sort((a, b) => a.score[0] - b.score[0] || a.score[1] - b.score[1]);
+  return candidates[0]?.name ?? null;
+}
+
 // The daemon owns refresh. Only read the current bearer for a fixed-origin,
 // cookie-free request. No redirects, raw responses or secrets over IPC.
 async function readUsage(home, config, p) {
@@ -75,40 +97,107 @@ async function readUsage(home, config, p) {
         if (body.length > 262144) res.destroy(Error());
       });
       res.on("end", () => {
-        try { resolve(usage(JSON.parse(body), p)); } catch { reject(Error()); }
+        try { resolve(reading(JSON.parse(body), p)); } catch { reject(Error()); }
       });
     });
     req.on("error", reject);
   });
 }
 
+const autoFolder = home => path.join(home,"chat-workspaces","Auto assignments");
+async function ensureAutoFolder(home) {
+  const dir = autoFolder(home);
+  await fs.mkdir(dir,{recursive:true,mode:0o700});
+  const stat = await fs.lstat(dir);
+  if (!stat.isDirectory() || stat.uid!==process.getuid() || stat.mode&0o077) throw Error("Invalid Auto directory");
+  return dir;
+}
+
+// Coordinate desktop clicks with the managed daemon’s quota moves. Only one change may be outstanding per root.
+async function changePermit(home,id) {
+  const lock=path.join(await ensureAutoFolder(home),id+".busy");
+  try { await fs.mkdir(lock,{mode:0o700}); }
+  catch (e) {
+    if (e.code!=="EEXIST" || Date.now()-(await fs.lstat(lock)).mtimeMs<180000) return null;
+    await fs.rmdir(lock);
+    await fs.mkdir(lock,{mode:0o700});
+  }
+  return () => fs.rmdir(lock).catch(()=>{});
+}
+
 function bridge(home, confirm, run, fetchUsage = readUsage) {
   const file = path.join(home, "chat-workspaces.json");
   const busy = new Set();
   const readings = new Map();
+  const inspecting = new Map();
   const cli = run ?? (async args => (await exec(path.join(home, "packages/app-server-daemon/current/bin/codex"),
     ["app-server", ...args], { cwd: home, env: { ...process.env, CODEX_HOME: home }, timeout: 45000, maxBuffer: 65536 })).stdout.trim());
+  // Status and quota effects often run together. Only share an in-flight read, never an old assignment.
+  const inspect = id => {
+    if (!inspecting.has(id)) {
+      const request = Promise.resolve().then(() => cli(["workspace", id])).finally(() => {
+        if (inspecting.get(id) === request) inspecting.delete(id);
+      });
+      inspecting.set(id, request);
+    }
+    return inspecting.get(id);
+  };
   return async function handle(sender, action, id, from, to) {
     try {
       const raw = await privateText(file);
       const config = JSON.parse(raw);
       const items = profiles(config);
       const names = items.map(p => p.name);
+      async function savedProfile() {
+        // The private pin is a display hint while a chat opens. Only the live daemon can authorize a move.
+        try {
+          const pin = JSON.parse(await privateText(path.join(home,"chat-workspaces","threads",id+".json")));
+          const p = items.find(p=>p.name===pin.workspace);
+          if (!p || p.account!==pin.account || p.user!==pin.user || !!pin.use_owner!==(config.owner_profile===p.name)) return null;
+          if ((pin.owner??null) !== (["personal","business"].includes(p.name)?null:config.owner)) return null;
+          return p.name;
+        } catch { return null; }
+      }
       const status = { enabled: config.enabled, names, automatic: !!config.auto_select?.length, fallback: config.default };
       if (action === "status" && (!config.enabled || id === null)) return status;
+      const getReading = async (p, renew = false) => {
+        const key = JSON.stringify([p,config.owner_profile]);
+        let cached = readings.get(key);
+        if (!cached || cached.until <= Date.now() + (renew ? 5000 : 0)) {
+          cached = { until: Date.now() + 30000, value: fetchUsage(home, config, p).catch(() => null) };
+          readings.set(key, cached);
+        }
+        const value = await cached.value;
+        if (!value?.windows?.length || !value.windows.every(w => w.reset * 1000 > Date.now())) {
+          if (readings.get(key) === cached) readings.delete(key);
+          return null;
+        }
+        return { ...value, until: Math.min(cached.until, ...value.windows.map(w => w.reset * 1000)) };
+      };
       if (action === "usage") {
-        const values = await Promise.all(items.map(async p => {
-          const key = JSON.stringify([p,config.owner_profile]);
-          let cached = readings.get(key);
-          if (!cached || cached.until <= Date.now()) {
-            cached = { until: Date.now() + 30000, value: fetchUsage(home, config, p).catch(() => null) };
-            readings.set(key, cached);
-          }
-          const windows = await cached.value;
-          return [p.name, windows?.every(w => w.reset * 1000 > Date.now()) ? windows : null];
-        }));
+        const values = await Promise.all(items.map(async p => [p.name, (await getReading(p))?.windows ?? null]));
         if (await privateText(file) !== raw) throw Error();
         return Object.fromEntries(values);
+      }
+      const overview = async () => {
+        const entries = await Promise.all(items.map(async p => ({ name: p.name, ...await getReading(p, true) })));
+        if (await privateText(file) !== raw) throw Error();
+        return { entries, best: preferredProfile(config.auto_select ?? [], entries), owner: config.owner_profile ?? null };
+      };
+      if (action === "meters" && config.enabled) return await overview();
+      if (action === "quota") {
+        // Only new drafts can specify a choice. An existing chat must be loaded and verified by the daemon.
+        const fresh = id === null;
+        if (!config.enabled || (!fresh && (typeof id !== "string" || !thread.test(id) || from != null || busy.has(id)))) return null;
+        const current = fresh ? from : await inspect(id);
+        if ((!fresh || current != null) && !names.includes(current)) return null;
+        const candidates = current != null ? [current] : status.automatic ? config.auto_select : [config.default];
+        const eligible = items.filter(p => p.name !== config.owner_profile && candidates.includes(p.name));
+        if (!eligible.length) return null;
+        const results = await Promise.all(eligible.map(p => getReading(p, true)));
+        const until = Math.max(0, ...results.map(v => v?.available ? v.until : 0));
+        if (until <= Date.now() || await privateText(file) !== raw || (!fresh && (busy.has(id) || await inspect(id) !== current))) return null;
+        return { until };
       }
       if (action === "enable" && !config.enabled && !busy.has("enable")) {
         busy.add("enable");
@@ -129,21 +218,70 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
         } finally { busy.delete("enable"); }
       }
       if (!config.enabled || typeof id !== "string" || !thread.test(id)) throw Error();
-      const read = () => cli(["workspace", id]);
+      const read = () => inspect(id);
+      const modePath=path.join(autoFolder(home),id+".json");
+      // Bind opt-in to the exact owner and the list of approved users and workspaces. Never infer Auto from a manually assigned alias.
+      const binding=require("node:crypto").createHash("sha256").update(JSON.stringify([config.owner,config.owner_profile,items,config.auto_select])).digest("hex");
+      const follows = async name => {
+        if (!status.automatic || !names.includes(name)) return false;
+        try {
+          const mode=JSON.parse(await privateText(modePath));
+          return mode.thread===id && mode.binding===binding && mode.current===name;
+        } catch { return false; }
+      };
+      async function setMode(name,auto) {
+        if (!auto) {
+          await fs.unlink(modePath).catch(e=>{if(e.code!=="ENOENT")throw e;});
+          return;
+        }
+        const tmp=modePath+"."+require("node:crypto").randomUUID();
+        try {
+          await fs.writeFile(tmp,JSON.stringify({thread:id,binding,current:name})+"\n",{flag:"wx",mode:0o600});
+          if (await privateText(file)!==raw) throw Error();
+          await fs.rename(tmp,modePath);
+        } finally { await fs.unlink(tmp).catch(()=>{}); }
+      }
       if (action === "status") {
         const current = await read().catch(() => null);
-        return { ...status, current: names.includes(current) ? current : null };
+        const saved=names.includes(current)?null:await savedProfile();
+        return { ...status, current:names.includes(current)?current:null, saved, follow:await follows(current??saved) };
       }
-      if (action !== "move" || !names.includes(from) || !names.includes(to) || busy.has(id)) throw Error();
+      if (action==="startAuto" && status.automatic) {
+        const release=await changePermit(home,id);
+        if (!release) return {stale:true};
+        try {
+          const current=await savedProfile();
+          if (!config.auto_select.includes(current) || await read()!==current) return {stale:true};
+          await setMode(current,true);
+          return {current,follow:true};
+        } finally { await release(); }
+      }
+      const automatic = action === "move" && to === "@auto" && status.automatic;
+      if (action!=="move" || !names.includes(from) || (!automatic && !names.includes(to)) || busy.has(id)) throw Error();
       busy.add(id);
+      let release;
       try {
+        const report=automatic ? await overview() : null;
+        release=await changePermit(home,id);
+        if (!release) return {stale:true};
         if (await read() !== from || await privateText(file) !== raw) return { stale: true };
-        if (!await confirm(sender, { id, from, to })) return { cancelled: true };
-        if (await read() !== from || await privateText(file) !== raw) return { stale: true };
-        const current = await cli(["workspace", id, to]);
-        if (current !== to) throw Error();
-        return { current };
-      } finally { busy.delete(id); }
+        if (automatic) {
+          to=preferredProfile(config.auto_select,report.entries);
+          await setMode(from,true);
+          if (!to) return {current:from,follow:true,noCapacity:true};
+        }
+        if (to===from) {
+          if (!automatic) await setMode(from,false);
+          return {current:from,follow:automatic,retained:true};
+        }
+        inspecting.delete(id);
+        let current;
+        try { current=await cli(["workspace",id,to]); }
+        finally { inspecting.delete(id); }
+        if (current!==to) throw Error();
+        await setMode(current,automatic);
+        return {current,follow:automatic};
+      } finally { if (release) await release(); busy.delete(id); }
     } catch { return { unavailable: true }; }
   };
 }
@@ -164,21 +302,34 @@ function install({ app, session, ipcMain, dialog }) {
     const target = session.defaultSession;
     const handle = bridge(home, async (sender, op) => {
       if (sender.isDestroyed() || !sender.isFocused()) return false;
-      const move = !!op.id;
       const result = await dialog.showMessageBox({
-        type: "question", buttons: ["Cancel", move ? "Switch this chat" : "Enable profiles"],
+        type: "question", buttons: ["Cancel", "Enable profiles"],
         defaultId: 0, cancelId: 0, noLink: true,
-        message: move ? `Move this chat from ${op.from} to ${op.to}?` : "Enable per-chat accounts?",
-        detail: move ? `Chat ${op.id.slice(-8)} and its agents will use ${op.to}. Its organization may receive previous messages and tool results. A quota wait may resume immediately.`
-          : `Accounts: ${op.names.join(", ")}. New local chats use ${op.automatic ? "the lowest verified usage" : op.fallback} by default. This disables global workspace switching, including Plus if it is absent here. Already loaded chats keep their shared login until unloaded.`
+        message: "Enable per-chat accounts?",
+        detail: `Accounts: ${op.names.join(", ")}. New local chats use ${op.automatic ? "the lowest verified usage" : op.fallback} by default. Switching a chat also moves its agents and may share previous messages and tool results with the selected account. Already loaded chats keep their shared login until unloaded.`
       });
       return result.response === 1 && !sender.isDestroyed();
     });
     ipcMain.handle(channel, (event, ...args) => trusted(event, target) ? handle(event.sender, ...args) : { unavailable: true });
+    // The daemon may finish an automatic move while a different window is active.
+    ensureAutoFolder(home).then(dir=>{
+      let timer;
+      const watcher=require("node:fs").watch(dir,(_event,file)=>{
+        if (!file?.endsWith(".json")) return;
+        clearTimeout(timer);
+        timer=setTimeout(()=>{
+          for (const view of require("electron").webContents.getAllWebContents()) {
+            if (!view.isDestroyed() && view.session===target && view.getURL().startsWith("app://-/")) view.send(channel+":refresh");
+          }
+        },80);
+      });
+      watcher.on("error",()=>watcher.close());
+      app.once("will-quit",()=>{ clearTimeout(timer);watcher.close(); });
+    }).catch(()=>{});
     target.registerPreloadScript({ type: "frame", filePath: path.join(__dirname, "chat-profiles-preload.cjs") });
   };
   const safe = () => { try { start(); } catch { console.warn("Per-chat accounts unavailable"); } };
   if (app.isReady()) safe(); else app.once("ready", safe);
 }
 
-module.exports = { install, bridge, profiles, usage, trusted };
+module.exports = { install, bridge, profiles, usage, reading, preferredProfile, trusted };
