@@ -117,6 +117,7 @@ pub(crate) struct AccountRequestProcessor {
     active_login: Arc<Mutex<Option<ActiveLogin>>>,
     workspace_routing: Arc<Mutex<Option<workspace_routing::CachedWorkspaceRouting>>>,
     workspace_routing_fetches: Arc<Mutex<workspace_routing::WorkspaceRoutingFetches>>,
+    chat_routes: Arc<Mutex<workspace_routing::ChatRoutes>>,
     workspace_routing_shutdown: CancellationToken,
     gateway_login: Arc<std::sync::Mutex<Option<gateway_oauth::ActiveGatewayLogin>>>,
     gateway_clients:
@@ -157,6 +158,7 @@ impl AccountRequestProcessor {
             gateway_clients: Arc::new(std::sync::Mutex::new(HashMap::new())),
             workspace_routing: Arc::new(Mutex::new(None)),
             workspace_routing_fetches: Arc::new(Mutex::new(HashMap::new())),
+            chat_routes: Arc::default(),
             workspace_routing_shutdown: CancellationToken::new(),
             enterprise_login,
         });
@@ -164,6 +166,18 @@ impl AccountRequestProcessor {
         processor
             .auth_manager
             .set_workspace_routing_resolver(Arc::downgrade(&resolver));
+        // Personal Auto follows loaded roots independently of desktop and mobile client lifetimes.
+        let weak = Arc::downgrade(&processor);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                let Some(owner) = weak.upgrade() else { break };
+                tokio::select! {
+                    _ = owner.workspace_routing_shutdown.cancelled() => break,
+                    _ = owner.thread_manager.check_chat_quotas() => {}
+                }
+            }
+        });
         let startup = processor.clone();
         tokio::spawn(async move {
             let _ = startup

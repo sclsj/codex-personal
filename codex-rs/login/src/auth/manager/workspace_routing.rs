@@ -48,6 +48,13 @@ pub struct WorkspaceRoutingRequest {
 /// can be established; a cache miss is not evidence of an independent destination.
 /// Implementations must reject failed discovery and changes to the selected account.
 pub trait WorkspaceRoutingResolver: Send + Sync {
+    fn chat_exhausted(
+        &self,
+        _manager: Arc<AuthManager>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Return the most-used and next-most-used included quota windows.
     fn chat_usage(
         &self,

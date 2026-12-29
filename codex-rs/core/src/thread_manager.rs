@@ -658,6 +658,28 @@ impl ThreadManager {
         Ok((selected, changed))
     }
 
+    pub async fn check_chat_quotas(&self) {
+        let mut checks = tokio::task::JoinSet::new();
+        for id in self.list_thread_ids().await {
+            let Ok(thread) = self.get_thread(id).await else { continue };
+            let manager = Arc::clone(&thread.session.services.auth_manager);
+            if manager.supports_chat_failover(id) {
+                checks.spawn(async move {
+                    if manager.fail_over_chat(id).await.unwrap_or(false) { Some(manager) } else { None }
+                });
+            }
+        }
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some(manager)) = result {
+                for loaded in self.state.threads.read().await.values() {
+                    if Arc::ptr_eq(&manager, &loaded.session.services.auth_manager) {
+                        loaded.session.request_mcp_runtime_refresh(McpRefreshReason::AccountWorkspaceSwitched);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn runtime_auth_for_workspace(
         &self,
         config: &Config,

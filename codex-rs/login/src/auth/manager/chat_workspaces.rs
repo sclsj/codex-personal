@@ -2,9 +2,33 @@
 use super::*;
 use codex_protocol::ThreadId;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use std::collections::HashSet;
 use std::io;
 use std::io::Write;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NativeSettings {
+    verification_cache_seconds: u64,
+    auto_failover: bool,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct AutoAssignment {
+    thread: String,
+    binding: String,
+    current: String,
+}
+
+struct MoveGuard(PathBuf);
+impl Drop for MoveGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +88,17 @@ fn validate_name(name: &str) -> io::Result<()> {
 }
 
 impl Settings {
+    // Match the desktop marker exactly, including field order for each profile.
+    fn binding(&self) -> io::Result<String> {
+        let mut items = Vec::new();
+        for name in self.names() {
+            let pin = self.resolve(name, self.owner.clone().unwrap_or_default())?;
+            items.push(BusinessProfile { name: pin.workspace, account: pin.account, user: pin.user });
+        }
+        let data = serde_json::to_vec(&(&self.owner, &self.owner_profile, items, &self.auto_select))?;
+        Ok(format!("{:x}", Sha256::digest(data)))
+    }
+
     fn names(&self) -> impl Iterator<Item = &str> {
         self.personal.iter().map(|_| "personal")
             .chain(self.business.iter().map(|_| "business"))
@@ -144,6 +179,8 @@ pub(super) struct ChatScope {
     pin: RwLock<Pin>,
     assignment: Option<PathBuf>,
     root_thread: ThreadId,
+    verification_ttl: Duration,
+    auto_failover: bool,
 }
 
 // Only the owner of a grant may rotate it. Different root chats have
@@ -573,6 +610,11 @@ impl AuthManager {
         // No candidate is persisted until it has passed validation and won.
         self.check_chat_owner(&pin)?;
         pin.save(assignment.as_deref())?;
+        if fresh && saved.is_none() && !settings.auto_select.is_empty() && assignment.is_some()
+            && manager.chat_scope.as_ref().is_some_and(|scope| scope.auto_failover)
+        {
+            self.store_auto_assignment(thread, &settings, &pin.workspace)?;
+        }
         Ok(Some(manager))
     }
 
@@ -615,7 +657,14 @@ impl AuthManager {
         pin: &Pin,
     ) -> io::Result<Arc<Self>> {
         self.check_chat_owner(pin)?;
-        let auth = Box::pin(pin.load(self, &self.auth_route_config, None)).await?;
+        let native = self.native_profile_settings().await?;
+        let verification_ttl = Duration::from_secs(native.verification_cache_seconds.min(300));
+        let cached = self.chat_pat_cache.lock().ok().and_then(|mut cache| {
+            cache.retain(|_, (at, _)| at.elapsed() < verification_ttl);
+            cache.get(&pin.workspace).map(|(_, auth)| auth.clone())
+        });
+        // Always read the file. The PAT loader reuses metadata only for the exact same bearer.
+        let auth = Box::pin(pin.load(self, &self.auth_route_config, cached.as_ref())).await?;
         pin.validate(&auth)?;
         let mut manager = Self::from_loaded_auth_config(
             AuthConfig {
@@ -640,6 +689,8 @@ impl AuthManager {
             pin: RwLock::new(pin.clone()),
             assignment,
             root_thread: thread,
+            verification_ttl,
+            auto_failover: native.auto_failover,
         });
         if let Some(resolver) = self.workspace_routing_resolver.get() {
             manager.set_workspace_routing_resolver(resolver.clone());
@@ -650,8 +701,88 @@ impl AuthManager {
             let resolver = weak.upgrade().ok_or_else(|| denied("Workspace discovery unavailable"))?;
             resolver.resolve_chat(Arc::clone(&manager), None).await?;
         }
-        pin.validate(&manager.auth_cached().ok_or_else(|| denied("Workspace validation failed"))?)?;
+        let verified = manager.auth_cached().ok_or_else(|| denied("Workspace validation failed"))?;
+        pin.validate(&verified)?;
+        if !verification_ttl.is_zero() && verified.is_personal_access_token_auth()
+            && !Self::auths_equal_for_refresh(cached.as_ref(), Some(&verified))
+            && let Ok(mut cache) = self.chat_pat_cache.lock()
+        {
+            cache.insert(pin.workspace.clone(), (Instant::now(), verified));
+        }
         Ok(manager)
+    }
+
+    async fn native_profile_settings(&self) -> io::Result<NativeSettings> {
+        Ok(read_optional(&self.codex_home.join("chat-workspaces/Native settings.json")).await?.unwrap_or_default())
+    }
+
+    pub fn chat_verification_ttl(&self) -> Duration {
+        self.chat_scope.as_ref().map_or(Duration::ZERO, |scope| scope.verification_ttl)
+    }
+
+    pub fn supports_chat_failover(&self, thread: ThreadId) -> bool {
+        self.chat_scope.as_ref().is_some_and(|s| s.auto_failover && s.root_thread == thread && s.assignment.is_some())
+    }
+
+    fn mode_file(&self, thread: ThreadId) -> PathBuf {
+        self.codex_home.join("chat-workspaces/Auto assignments").join(format!("{thread}.json"))
+    }
+
+    fn store_auto_assignment(&self, thread: ThreadId, settings: &Settings, current: &str) -> io::Result<()> {
+        let file = self.mode_file(thread);
+        let parent = file.parent().ok_or_else(|| denied("Missing Auto directory"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let mode = AutoAssignment { thread: thread.to_string(), binding: settings.binding()?, current: current.to_owned() };
+        tmp.write_all(&serde_json::to_vec(&mode)?)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(file).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    // Run only for loaded, opted-in roots. Missing or ambiguous quota evidence leaves the current turn untouched.
+    pub async fn fail_over_chat(self: &Arc<Self>, thread: ThreadId) -> io::Result<bool> {
+        if !self.supports_chat_failover(thread) { return Ok(false); }
+        let scope = self.chat_scope.as_ref().ok_or_else(|| denied("Chat scope unavailable"))?;
+        let root = scope.root()?;
+        let mode_path = root.mode_file(thread);
+        let Some(mode) = read_optional::<AutoAssignment>(&mode_path).await? else { return Ok(false) };
+        let path = root.codex_home.join("chat-workspaces.json");
+        let Some(mut settings) = read_optional::<Settings>(&path).await? else { return Ok(false) };
+        settings.validate()?;
+        let previous = scope.pin()?;
+        let epoch = self.workspace_epoch();
+        if !settings.enabled || settings.auto_select.is_empty() || mode.thread != thread.to_string()
+            || mode.current != previous.workspace || mode.binding != settings.binding()?
+            || !root.native_profile_settings().await?.auto_failover
+        {
+            return Ok(false);
+        }
+        root.check_chat_owner(&previous)?;
+        let resolver = root.workspace_routing_resolver.get().and_then(Weak::upgrade)
+            .ok_or_else(|| denied("Auto needs a routing resolver"))?;
+        if !resolver.chat_exhausted(Arc::clone(self)).await? { return Ok(false); }
+        settings.auto_select.retain(|n| *n != previous.workspace);
+        let (target, next) = root.least_used_chat_workspace(thread, None, &settings, previous.owner()).await?;
+        // Do not hold the writer permit over slow discovery. Recheck both the pin and policy before committing.
+        let lock = mode_path.with_extension("busy");
+        std::fs::create_dir(&lock)?;
+        let _lease = MoveGuard(lock);
+        let gate = self.workspace_switch_permit().await;
+        let Some(latest) = read_optional::<Settings>(&path).await? else { return Ok(false) };
+        latest.validate()?;
+        if self.workspace_epoch() != epoch || scope.pin()? != previous || !latest.enabled
+            || latest.binding()? != mode.binding || read_optional::<AutoAssignment>(&mode_path).await? != Some(mode)
+            || read_optional::<Pin>(&root.chat_assignment(thread)).await?.as_ref() != Some(&previous)
+            || !root.native_profile_settings().await?.auto_failover
+        {
+            return Ok(false);
+        }
+        let changed = self.publish_chat_profile(scope, &root, &previous, &target, gate).await?;
+        if changed && root.store_auto_assignment(thread, &latest, &next.workspace).is_err() {
+            tracing::warn!("failed to retain Auto mode after a verified profile change");
+        }
+        Ok(changed)
     }
 
     /// Validate the destination before publishing anything. No token exchange or
@@ -665,22 +796,39 @@ impl AuthManager {
         if scope.root_thread != thread {
             return Err(denied("Select the workspace on the root chat"));
         }
-        let mut gate = self.workspace_switch_permit().await;
+        let gate = self.workspace_switch_permit().await;
         let root = scope.root()?;
         let previous = scope.pin()?;
         root.check_chat_owner(&previous)?;
         let target = root.for_chat_workspace(thread, None, Some(requested), true).await?
             .ok_or_else(|| denied("Per-chat workspaces are disabled"))?;
+        let changed = self.publish_chat_profile(scope, &root, &previous, &target, gate).await?;
+        // A direct CLI pin also disables automatic moves. The desktop coordinates its own policy update under the same lease.
+        let path = root.mode_file(thread);
+        if scope.auto_failover && !path.with_extension("busy").exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(changed)
+    }
+
+    async fn publish_chat_profile(
+        &self,
+        scope: &ChatScope,
+        root: &AuthManager,
+        previous: &Pin,
+        target: &AuthManager,
+        mut gate: tokio::sync::OwnedRwLockWriteGuard<Option<(u64, u64)>>,
+    ) -> io::Result<bool> {
         let _guard = self.refresh_lock.acquire().await.map_err(|_| denied("Chat refresh unavailable"))?;
         let next = target.chat_scope.as_ref()
             .ok_or_else(|| denied("Missing destination workspace"))?.pin()?;
-        if next.owner() != previous.owner() || (next.workspace == previous.workspace && next != previous) {
+        if next.owner() != previous.owner() || (next.workspace == previous.workspace && &next != previous) {
             return Err(denied("Chat owner or selected profile identity changed"));
         }
         let auth = target.auth_cached().ok_or_else(|| denied("Chat workspace unavailable"))?;
         next.validate(&auth)?;
         root.check_chat_owner(&next)?;
-        if previous == next && Self::auths_equal_for_refresh(
+        if previous == &next && Self::auths_equal_for_refresh(
             self.auth_cached().as_ref(), Some(&auth),
         ) {
             return Ok(false);

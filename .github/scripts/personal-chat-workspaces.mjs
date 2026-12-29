@@ -1,6 +1,7 @@
 // One packaged daemon, one shared history, independent synthetic workspace grants.
 // All traffic stays on the runner. Each turn is checked at the model endpoint.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -89,7 +90,7 @@ function savePat(folder, name, version = 1) {
   pats.set(pat(name, version), name);
   writeFileSync(join(folder, 'auth.json'), JSON.stringify({ personal_access_token: pat(name, version) }));
 }
-let patFault;
+let patFault, membershipReads = 0, identityReads = 0;
 const backend = createServer(async (req, res) => {
   try {
     const path = req.url.split('?')[0];
@@ -99,6 +100,7 @@ const backend = createServer(async (req, res) => {
       ?? (bearer === token('personal', 'owner') ? 'personal' : undefined);
     if (path.endsWith('/v1/user-auth-credential/whoami')) {
       assert.equal(req.method, 'GET');
+      identityReads++;
       if (!patName || (a === 'studio' && patFault === 'revoked')) return send(res, 401, {});
       const fault = a === 'studio' ? patFault : undefined;
       return send(res, 200, {
@@ -130,6 +132,7 @@ const backend = createServer(async (req, res) => {
       });
     }
     if (path.endsWith('/wham/accounts/check')) {
+      membershipReads++;
       const memberships = extra[a] ? [accountId(a)] : ['personal', 'business'];
       return send(res, 200, { accounts: memberships.filter(id => rejectBusiness !== 'missing' || id !== 'business').map(id => ({
         id, structure: id === 'personal' ? 'personal' : 'workspace', plan_type: id === 'business' && rejectBusiness === 'plan' ? 'plus' : plan(id),
@@ -185,7 +188,7 @@ const backend = createServer(async (req, res) => {
     if (label === 'PATREPLACE' && attempts.length === 1) {
       return send(res, 401, { error: { code: 'invalid_token', message: 'revoked fixture' } });
     }
-    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK', 'PAIRWAIT'].includes(label) && attempts.length === 1) {
+    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK', 'PAIRWAIT', 'NATIVEAUTO'].includes(label) && attempts.length === 1) {
       res.setHeader('x-codex-active-limit', 'codex');
       return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
@@ -622,6 +625,42 @@ try {
   await stop();
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), managedOwner);
   console.log('PASS existing Business OAuth owner plus same-organization PAT login via stdin, both switch directions');
+
+  // Exercise the opt-in native settings separately so the uncached validation tests above remain strict.
+  const nativeSettings = join(dir, 'Native settings.json');
+  writeFileSync(nativeSettings, JSON.stringify({ auto_failover: true, verification_cache_seconds: 120 }));
+  await boot();
+  const nativeAuto = await create();
+  assert.equal((await select(nativeAuto)).workspace, 'studio');
+  const nativeMode = join(dir, 'Auto assignments', nativeAuto + '.json');
+  const identities = [{name:'business', account:sameOrg.business, user:sameOrg.owner}, ...sameOrg.additional_business.map(({name,account,user})=>({name,account,user}))];
+  const fingerprint = createHash('sha256').update(JSON.stringify([sameOrg.owner,sameOrg.owner_profile,identities,sameOrg.auto_select])).digest('hex');
+  assert.deepEqual(JSON.parse(readFileSync(nativeMode)),{thread:nativeAuto,binding:fingerprint,current:'studio'});
+  const checkCount = membershipReads, patCount = identityReads;
+  const manual = await create('studio');
+  await select(manual,'business');
+  await select(manual,'studio');
+  assert.equal(identityReads,patCount,'same PAT metadata should be warm');
+  assert.equal(membershipReads,checkCount,'same credentials and config should reuse verified routing');
+  const pausedAuto = await turn(nativeAuto,'NATIVEAUTO');
+  await paused(pausedAuto);
+  usage.studio = [100,2,'blocked'];
+  await done(pausedAuto);
+  assert.deepEqual(route('NATIVEAUTO'),['studio','business']);
+  assert.equal((await select(manual)).workspace,'studio','a manually pinned sibling must stay put');
+  assert.equal(JSON.parse(readFileSync(nativeMode)).current,'business');
+  await select(nativeAuto,'business');
+  assert(!existsSync(nativeMode),'explicitly selecting the active profile pins the chat');
+  savePat(studioHome,'studio',3);
+  patFault='user';
+  await assert.rejects(create('studio'),/workspace|credential|token/i);
+  assert(identityReads>patCount,'changed credential must be verified again');
+  patFault=undefined;
+  savePat(studioHome,'studio');
+  usage.studio=[1,2];
+  await stop();
+  rmSync(nativeSettings);
+  console.log('PASS scoped warm checks, bearer replacement, native same-turn failover, manual pin and unchanged sibling');
 
   // One user's Plus login and Business token, alongside a different
   // token holder in the same organization. No exchange on the global login.

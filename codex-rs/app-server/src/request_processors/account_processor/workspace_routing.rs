@@ -16,6 +16,8 @@ use codex_login::auth::RefreshTokenFailedError;
 use codex_model_provider::ProviderAccount;
 use codex_model_provider::ProviderAccountError;
 use codex_model_provider::ProviderAccountState;
+use sha2::Digest;
+use sha2::Sha256;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -34,6 +36,18 @@ pub(super) struct WorkspaceRoutingKey {
 // Results live through same-key waiters, even if another key replaces the cache.
 // Weak entries are pruned on the next read after those requests finish.
 pub(super) type WorkspaceRoutingFetches = HashMap<WorkspaceRoutingKey, Weak<WorkspaceRoutingFetch>>;
+
+// Keep profile discovery out of the global account cache. The inner lookup still checks the request's
+// credential generation, selected account and effective/required bootstrap URLs on every use.
+#[derive(Default)]
+pub(super) struct ChatRoutes {
+    entries: HashMap<[u8; 32], ChatRouteSlot>,
+}
+struct ChatRouteSlot {
+    created: std::time::Instant,
+    route: Arc<Mutex<Option<CachedWorkspaceRouting>>>,
+    fetches: Arc<Mutex<WorkspaceRoutingFetches>>,
+}
 
 pub(super) struct WorkspaceRoutingFetch {
     discovery: Semaphore,
@@ -186,6 +200,36 @@ fn workspace_config_load_reason(error: &io::Error) -> String {
 }
 
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
+    fn chat_exhausted(
+        &self,
+        manager: Arc<codex_login::AuthManager>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>> {
+        Box::pin(async move {
+            let unavailable = || io::Error::other("Cannot verify current profile usage");
+            let auth = manager.auth_cached().ok_or_else(unavailable)?;
+            let account = auth.get_account_id().ok_or_else(unavailable)?;
+            let user = auth.get_chatgpt_user_id().ok_or_else(unavailable)?;
+            let config = self.config_manager.load_latest_config(None).await.map_err(|_| unavailable())?;
+            let runtime = self.thread_manager.runtime_auth_for_workspace(&config, &manager)?;
+            let client = BackendClient::from_auth_with_runtime(
+                &config.chatgpt_base_url, &auth, manager.http_client_factory(), runtime.as_ref(), &Default::default(),
+            ).await.map_err(|_| unavailable())?;
+            let response = tokio::time::timeout(Duration::from_secs(8), client.get_rate_limits_with_reset_credits())
+                .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+            if response.account_id.as_ref() != Some(&account) || response.user_id.as_ref() != Some(&user) {
+                return Ok(false);
+            }
+            let Some(limit) = response.rate_limits.iter().find(|s| s.limit_id.as_deref() == Some("codex")) else { return Ok(false) };
+            Ok(manager.chat_workspace_accepts_plan(limit.plan_type) && (
+                response.ordinary_usage_allowed == Some(false) || limit.rate_limit_reached_type.is_some()
+                || limit.spend_control_reached == Some(true)
+                || limit.individual_limit.as_ref().is_some_and(|v| v.remaining_percent <= 0)
+                || [limit.primary.as_ref(), limit.secondary.as_ref()].into_iter().flatten()
+                    .any(|w| w.used_percent.is_finite() && w.used_percent >= 100.0)
+            ))
+        })
+    }
+
     fn chat_usage(
         &self,
         manager: Arc<codex_login::AuthManager>,
@@ -238,9 +282,28 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
             // different login. Never publish scoped discovery to global GUI state.
             scoped.workspace_routing = Arc::new(Mutex::new(None));
             scoped.workspace_routing_fetches = Arc::new(Mutex::new(HashMap::new()));
-            let selected = scoped.auth_manager.auth().await
-                .and_then(|auth| auth.get_account_id())
-                .ok_or_else(|| io::Error::other("Chat workspace login is unavailable"))?;
+            let unavailable = || io::Error::other("Chat workspace login is unavailable");
+            let auth = scoped.auth_manager.auth().await.ok_or_else(unavailable)?;
+            let selected = auth.get_account_id().ok_or_else(unavailable)?;
+            let ttl = scoped.auth_manager.chat_verification_ttl();
+            if !ttl.is_zero() {
+                let mut digest = Sha256::new();
+                digest.update(self.auth_manager.auth_change_state_receiver().borrow().owner_generation.to_le_bytes());
+                digest.update(selected.as_bytes());
+                digest.update([0]);
+                digest.update(auth.get_chatgpt_user_id().ok_or_else(unavailable)?.as_bytes());
+                digest.update([0, u8::from(auth.is_personal_access_token_auth())]);
+                digest.update(auth.get_token()?.as_bytes());
+                let key: [u8; 32] = digest.finalize().into();
+                let mut cache = self.chat_routes.lock().await;
+                cache.entries.retain(|_, slot| slot.created.elapsed() < ttl);
+                if cache.entries.len() >= 32 && !cache.entries.contains_key(&key) { cache.entries.clear(); }
+                let slot = cache.entries.entry(key).or_insert_with(|| ChatRouteSlot {
+                    created: std::time::Instant::now(), route: Arc::default(), fetches: Arc::default(),
+                });
+                scoped.workspace_routing = Arc::clone(&slot.route);
+                scoped.workspace_routing_fetches = Arc::clone(&slot.fetches);
+            }
             let account = scoped.read_account(request.as_ref()).await.map_err(io::Error::other)?;
             if request.is_none() && account.workspace_routing.as_ref()
                 .is_none_or(|r| r.chatgpt_account_id != selected)
