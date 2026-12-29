@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from personal_daemon import start_command
+from personal_daemon import main, start_command
 
 
 class PersonalDaemonTest(unittest.TestCase):
@@ -33,6 +33,17 @@ class PersonalDaemonTest(unittest.TestCase):
         with patch("os.kill", side_effect=ProcessLookupError) as probe:
             self.assertEqual(start_command(self.home), args)
             probe.assert_called_once_with(123, 0)
+
+    @patch("personal_daemon.subprocess.run")
+    @patch("personal_daemon.start_command", return_value=["codex", "app-server", "daemon", "start"])
+    def test_only_warm_on_actual_start(self, command, run):
+        run.return_value.stdout = b'{"status":"alreadyRunning"}'
+        self.assertEqual(main(), 0)
+        self.assertEqual(run.call_count, 1)
+        run.return_value.stdout = b'{"status":"started"}'
+        self.assertEqual(main(), 0)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args.args[0], ["codex", "app-server", "workspaces", "--prepare"])
 
     def test_running_or_recovering(self):
         self.write("app-server-daemon/daemon.pid", {"pid": os.getpid()})

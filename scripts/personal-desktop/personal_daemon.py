@@ -59,8 +59,13 @@ def main():
         args = start_command(home)
         if args:
             env = dict(os.environ, CODEX_HOME=str(home), CODEX_AUTO_RESUME_HOME=str(home))
-            subprocess.run(args, cwd=home, env=env, timeout=90, check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            result = subprocess.run(args, cwd=home, env=env, timeout=90, check=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            # Only warm a daemon we actually started. The GUI owns periodic refresh.
+            if json.loads(result.stdout).get("status") == "started":
+                subprocess.run([args[0], "app-server", "workspaces", "--prepare"],
+                               cwd=home, env=env, timeout=45, check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError):
         # Fail closed. launchd will retry on its next interval.
         return 1
