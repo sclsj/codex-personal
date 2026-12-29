@@ -205,7 +205,9 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
           if (!await confirm(sender, { names, automatic: status.automatic, fallback: status.fallback })) return { cancelled: true };
           // Validate the exact staged identities, including same-org members.
           const preview = JSON.parse(await cli(["workspaces", ...(config.owner_profile ? ["--current-owner"] : []),
-            ...(status.automatic ? ["--auto-select"] : []), "--setup", ...(config.additional_business ?? []).map(p => p.name)]));
+            ...(status.automatic ? ["--auto-select"] : []), "--setup",
+            ...(config.owner_profile === "business" && config.personal ? ["personal"] : []),
+            ...(config.additional_business ?? []).map(p => p.name)]));
           if (!isDeepStrictEqual(profiles(preview), items) || preview.owner !== config.owner ||
               preview.owner_profile !== config.owner_profile || await privateText(file) !== raw) throw Error();
           const tmp = file + "." + require("node:crypto").randomUUID();

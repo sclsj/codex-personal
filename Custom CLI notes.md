@@ -121,6 +121,15 @@ profile names. Changing the current login to a different workspace can
 invalidate the owner profile. Restore the original login before resuming
 its chats.
 
+For a Business owner with an independent same-user Plus login already in
+`chat-workspaces/personal`, use `codex app-server workspaces --current-owner
+--auto-select --setup personal studio` (replace `studio` with your existing
+additional Business names). The leading `personal` adds a manual fallback.
+Business remains the owner and default, and Plus stays out of Auto. On an
+enabled installation preserve the existing settings and add only the verified
+`personal` account ID. Select `personal` in the chat picker to resume a quota
+wait, or `business` to switch back. The selection persists across restarts.
+
 For concurrent Plus and Business on one user, you can keep a verified Plus
 login as the current owner and give its Business workspace a separate
 ChatGPT access token. Use a name like `main-business` for that token and

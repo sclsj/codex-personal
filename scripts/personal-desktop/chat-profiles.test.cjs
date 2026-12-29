@@ -110,6 +110,15 @@ test("activation requires matching setup, confirmation and private permissions",
   await fs.chmod(file, 0o644);
   assert.deepEqual(await send({}, "status", id), { unavailable: true });
 });
+test("Business owner can enable manual Plus without adding it to Auto", async t => {
+  const staged = { ...config, enabled: false, personal: "plus" };
+  const { dir, file } = await fixture(t, staged);
+  const send = bridge(dir, async () => true, async args =>
+    JSON.stringify(args.includes("personal") ? staged : config));
+  assert.deepEqual(await send({}, "enable"), { enabled: true });
+  assert.deepEqual(JSON.parse(await fs.readFile(file)), { ...staged, enabled: true });
+  assert.deepEqual((await send({}, "status", null)).names, ["personal", "business", "studio"]);
+});
 test("reject web pages, nested frames and other sessions", () => {
   const frame = { url: "app://-/index.html" }, session = {};
   const event = { senderFrame: frame, sender: { mainFrame: frame, session } };

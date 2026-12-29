@@ -108,7 +108,10 @@ impl Settings {
 
     fn validate(&self) -> io::Result<()> {
         let valid_pair = match (&self.personal, &self.business, self.owner_profile.as_deref()) {
-            (Some(p), Some(b), None) => valid_id(p) && valid_id(b) && p != b,
+            (Some(p), Some(b), None | Some("business")) => {
+                valid_id(p) && valid_id(b) && p != b
+                    && (self.owner_profile.is_none() || self.owner.is_some())
+            }
             (Some(p), None, Some("personal")) => valid_id(p) && self.owner.is_some(),
             (None, Some(b), Some("business")) => valid_id(b) && self.owner.is_some(),
             _ => false,
@@ -464,6 +467,14 @@ impl AuthManager {
         current_owner: bool,
         route: &AuthRouteConfig,
     ) -> io::Result<String> {
+        // A Business owner can add same-user Plus without expanding Auto.
+        let (primary, names): (&[&str], _) = if !current_owner {
+            (&["personal", "business"], names)
+        } else if let [first, rest @ ..] = names && first == "personal" {
+            (&["owner", "personal"], rest)
+        } else {
+            (&["owner"], names)
+        };
         for name in names {
             validate_name(name)?;
         }
@@ -479,7 +490,6 @@ impl AuthManager {
         };
         let mut grants = HashSet::new();
         let mut logins = HashSet::new();
-        let primary: &[&str] = if current_owner { &["owner"] } else { &["personal", "business"] };
         for name in primary.iter().copied().chain(names.iter().map(String::as_str)) {
             let is_owner = current_owner && settings.owner.is_none();
             let path = if is_owner { home.to_owned() } else { home.join("chat-workspaces").join(name) };
@@ -514,7 +524,12 @@ impl AuthManager {
                 settings.owner = Some(pin.user.clone());
             }
             match name {
-                "personal" => settings.personal = Some(pin.account),
+                "personal" => {
+                    if settings.personal.is_some() || settings.owner.as_ref() != Some(&pin.user) {
+                        return Err(denied("Personal requires the same user as the Business owner"));
+                    }
+                    settings.personal = Some(pin.account);
+                }
                 "business" => {
                     if settings.owner.as_ref() != Some(&pin.user) {
                         return Err(denied("Personal and the primary Business login must have the same user"));
@@ -525,7 +540,7 @@ impl AuthManager {
                     name: pin.workspace, account: pin.account, user: pin.user,
                 }),
             }
-            if auto_select {
+            if auto_select && !(current_owner && !is_owner && name == "personal") {
                 settings.auto_select.push(name.to_owned());
             }
         }

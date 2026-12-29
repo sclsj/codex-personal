@@ -193,7 +193,7 @@ const backend = createServer(async (req, res) => {
     if (label === 'PATREPLACE' && attempts.length === 1) {
       return send(res, 401, { error: { code: 'invalid_token', message: 'revoked fixture' } });
     }
-    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK', 'PAIRWAIT', 'NATIVEAUTO'].includes(label) && attempts.length === 1) {
+    if (['WAIT', 'MOVE', 'STOP', 'ACCOUNTMOVE', 'PATMOVE', 'PATBACK', 'PAIRWAIT', 'NATIVEAUTO', 'PLUSFALLBACK'].includes(label) && attempts.length === 1) {
       res.setHeader('x-codex-active-limit', 'codex');
       return send(res, 429, { error: { type: 'usage_limit_reached', plan_type: plan(a),
         resets_at: Math.floor(Date.now() / 1000) + 18000 } });
@@ -686,6 +686,33 @@ try {
   console.log('PASS isolated Plus relay request, rejected mismatched user and unchanged Business login');
   rmSync(nativeSettings);
   console.log('PASS scoped warm checks, bearer replacement, native same-turn failover, manual pin and unchanged sibling');
+
+  // Keep existing Business pins and only move the paused turn onto Plus.
+  const fallback = JSON.parse(await previewOwner('personal', 'studio'));
+  assert.deepEqual(fallback, { ...sameOrg, personal: 'personal' });
+  writeFileSync(settings, JSON.stringify({ ...fallback, enabled: true }));
+  await boot();
+  await call('thread/resume', { threadId: colleague, excludeTurns: true });
+  const exhausted = await turn(colleague, 'PLUSFALLBACK');
+  await paused(exhausted);
+  login(join(dir, 'personal'), 'personal', generation.personal, 'another-user');
+  await assert.rejects(previewOwner('personal', 'studio'));
+  await assert.rejects(select(colleague, 'personal'));
+  assert.equal(await cli(colleague), 'business');
+  login(join(dir, 'personal'), 'personal', generation.personal);
+  assert.equal(await cli(colleague, 'personal'), 'personal');
+  await done(exhausted);
+  assert.deepEqual(route('PLUSFALLBACK'), ['business', 'personal']);
+  await stop();
+  await boot();
+  await call('thread/resume', { threadId: colleague, excludeTurns: true });
+  assert.equal(await cli(colleague), 'personal');
+  assert.equal(await cli(colleague, 'business'), 'business');
+  await done(await turn(colleague, 'BACKTOOWNER'));
+  assert.deepEqual(route('BACKTOOWNER'), ['business']);
+  await stop();
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), managedOwner);
+  console.log('PASS Business owner to manual Plus on the original quota turn, restart, and return to owner');
 
   // One user's Plus login and Business token, alongside a different
   // token holder in the same organization. No exchange on the global login.

@@ -664,10 +664,10 @@ enum AppServerSubcommand {
         /// Include Personal, Business and these additional Business login directories.
         #[arg(long, num_args = 0.., value_name = "NAME")]
         setup: Option<Vec<String>>,
-        /// Include all listed profiles in automatic selection for new chats.
+        /// Include listed profiles in Auto except a manual Personal fallback.
         #[arg(long, requires = "setup")]
         auto_select: bool,
-        /// Use the current file login as the first profile, omitting the paired logins.
+        /// Use the current login. For a Business owner, start --setup with personal to add a manual Plus fallback.
         #[arg(long, requires = "setup")]
         current_owner: bool,
     },
