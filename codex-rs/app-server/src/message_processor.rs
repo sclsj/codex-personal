@@ -237,6 +237,10 @@ impl ConnectionSessionState {
         }
     }
 
+    fn is_remote_control(&self) -> bool {
+        self.origin == crate::transport::ConnectionOrigin::RemoteControl
+    }
+
     pub(crate) fn initialized(&self) -> bool {
         self.initialized.get().is_some()
     }
@@ -897,13 +901,26 @@ impl MessageProcessor {
             .await;
     }
 
+    fn relay_for(&self, session: &ConnectionSessionState) -> Option<&Arc<AuthManager>> {
+        self.personal_relay.as_ref().filter(|_| session.is_remote_control())
+    }
+
     pub(crate) async fn connection_initialized(
         &self,
         connection_id: ConnectionId,
-        request_attestation: bool,
+        session: &ConnectionSessionState,
     ) {
-        self.account_processor
-            .notify_workspace_routing_to_connection(connection_id);
+        // The first account/updated can arrive after account/read. Both must
+        // describe the same login, regardless of network completion order.
+        if let Some(manager) = self.relay_for(session) {
+            self.account_processor
+                .for_profile_read(Arc::clone(manager))
+                .notify_workspace_routing_to_connection(connection_id);
+        } else {
+            self.account_processor
+                .notify_workspace_routing_to_connection(connection_id);
+        }
+        let request_attestation = session.request_attestation();
         self.thread_processor
             .connection_initialized(
                 connection_id,
@@ -1044,7 +1061,7 @@ impl MessageProcessor {
                 )
                 .await?;
             if connection_initialized {
-                self.connection_initialized(connection_id, session.request_attestation())
+                self.connection_initialized(connection_id, &session)
                     .await;
             }
             return Ok(());
@@ -1182,9 +1199,7 @@ impl MessageProcessor {
             request_id: codex_request.id().clone(),
         };
         // Transport provenance is assigned by the server, never by clientInfo.
-        let relay = self.personal_relay.as_ref().filter(|_| {
-            matches!(session.origin, crate::transport::ConnectionOrigin::RemoteControl)
-        });
+        let relay = self.relay_for(&session);
         let mut codex_request = codex_request;
         if relay.is_some() {
             prepare_personal_remote_request(&mut codex_request)?;

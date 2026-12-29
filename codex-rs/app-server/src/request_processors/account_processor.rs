@@ -248,11 +248,39 @@ impl AccountRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    async fn warm_chat_catalog(&self, manager: Arc<AuthManager>) {
+        let Ok(config) = self.config_manager.load_latest_config(None).await else {
+            return;
+        };
+        if config.model_catalog.is_some()
+            || !config.model_provider.is_openai()
+            || config.model_provider.base_url.is_some()
+            || config.model_provider.model_catalog_url.is_some()
+            || !codex_model_provider::provider_uses_first_party_auth_path(&config.model_provider)
+            || self.config_manager.check_thread_model_provider(&config).await.is_err()
+        {
+            return;
+        }
+        let Ok(runtime) = self.thread_manager.runtime_auth_for_workspace(&config, &manager) else {
+            return;
+        };
+        let models = codex_core::build_models_manager(&config, manager, runtime.map(|(auth, _)| auth));
+        models.ensure_initialized(config.http_client_factory()).await;
+    }
+
     pub(crate) async fn prepare_chat_profiles(
         &self,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         // Preparation is advisory. Only thread/start can select and persist a profile.
-        let prepared = self.auth_manager.prepare_chat_profiles().await.unwrap_or(false);
+        let candidate = self.auth_manager.prepare_chat_profiles().await.ok().flatten();
+        let prepared = candidate.is_some();
+        if let Some(manager) = candidate
+            && manager.chat_usage_ttl() > Duration::from_secs(15)
+        {
+            // The desktop runs preparation in the background. A cache miss here must
+            // never affect admission or persist a pin. Send rechecks the live identity.
+            Box::pin(self.warm_chat_catalog(manager)).await;
+        }
         Ok(Some(codex_app_server_protocol::PrepareChatProfilesResponse { prepared }.into()))
     }
 

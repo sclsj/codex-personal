@@ -47,7 +47,24 @@ struct ChatRouteSlot {
     created: std::time::Instant,
     route: Arc<Mutex<Option<CachedWorkspaceRouting>>>,
     fetches: Arc<Mutex<WorkspaceRoutingFetches>>,
-    usage: Arc<Mutex<Option<ChatUsage>>>,
+    usage: Arc<ChatUsageSlot>,
+}
+
+#[derive(Default)]
+struct ChatUsageSlot {
+    refresh: Mutex<()>,
+    value: Mutex<Option<ChatUsage>>,
+}
+
+impl ChatUsageSlot {
+    async fn current(&self, ttl: Duration, base_url: &str) -> Option<Option<(u8, u8)>> {
+        let value = self.value.lock().await;
+        let saved = value.as_ref()?;
+        (saved.checked.elapsed() < ttl
+            && saved.resets_at > chrono::Utc::now().timestamp()
+            && saved.base_url == base_url)
+            .then_some(saved.score)
+    }
 }
 
 struct ChatUsage {
@@ -222,7 +239,7 @@ impl AccountRequestProcessor {
         Ok(digest.finalize().into())
     }
 
-    async fn usage_slot(&self, auth: &CodexAuth) -> Option<Arc<Mutex<Option<ChatUsage>>>> {
+    async fn usage_slot(&self, auth: &CodexAuth) -> Option<Arc<ChatUsageSlot>> {
         let key = self.chat_login_key(auth).ok()?;
         let routes = self.chat_routes.lock().await;
         routes.entries.get(&key).map(|entry| Arc::clone(&entry.usage))
@@ -258,7 +275,8 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
                     .any(|w| w.used_percent.is_finite() && w.used_percent >= 100.0)
             );
             if exhausted && let Some(slot) = self.usage_slot(&auth).await {
-                *slot.lock().await = None;
+                let _refresh = slot.refresh.lock().await;
+                *slot.value.lock().await = None;
             }
             Ok(exhausted)
         })
@@ -275,65 +293,67 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
             let account = auth.get_account_id().ok_or_else(unavailable)?;
             let user = auth.get_chatgpt_user_id().ok_or_else(unavailable)?;
             let config = self.config_manager.load_latest_config(None).await.map_err(|_| unavailable())?;
-            // Only the per-login slot is held across I/O. A concurrent Send joins
-            // a draft lookup without serializing other users or the global route map.
+            // A refresh never blocks a valid cached read. Cold requests still
+            // join the same per-login fetch and recheck expiry after waiting.
             let ttl = manager.chat_usage_ttl();
-            let mut slot = if !ttl.is_zero() && let Some(slot) = self.usage_slot(&auth).await {
-                Some(slot.lock_owned().await)
+            let slot = if ttl.is_zero() { None } else { self.usage_slot(&auth).await };
+            let _refresh = if let Some(slot) = &slot {
+                if allow_cached && let Some(score) = slot.current(ttl, &config.chatgpt_base_url).await {
+                    return score.ok_or_else(unavailable);
+                }
+                let guard = slot.refresh.lock().await;
+                if allow_cached && let Some(score) = slot.current(ttl, &config.chatgpt_base_url).await {
+                    return score.ok_or_else(unavailable);
+                }
+                Some(guard)
             } else {
                 None
             };
-            if allow_cached
-                && let Some(Some(saved)) = slot.as_deref()
-                && saved.checked.elapsed() < ttl
-                && saved.resets_at > chrono::Utc::now().timestamp()
-                && saved.base_url == config.chatgpt_base_url
-            {
-                return saved.score.ok_or_else(unavailable);
-            }
-            if let Some(entry) = slot.as_deref_mut() {
-                *entry = None;
-            }
-            let runtime = self.thread_manager.runtime_auth_for_workspace(&config, &manager)?;
-            let client = BackendClient::from_auth_with_runtime(
-                &config.chatgpt_base_url,
-                &auth,
-                manager.http_client_factory(),
-                runtime.as_ref(),
-                &Default::default(),
-            ).await.map_err(|_| unavailable())?;
-            let (snapshot, eligible) = tokio::time::timeout(
-                Duration::from_secs(8),
-                client.chat_usage_with_eligibility(&account, &user),
-            ).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
-            if !manager.chat_workspace_accepts_plan(snapshot.plan_type) {
-                return Err(unavailable());
-            }
-            let mut eligible = eligible && snapshot.spend_control_reached != Some(true)
-                && !snapshot.individual_limit.is_some_and(|limit| limit.remaining_percent <= 0);
-            let mut usage = Vec::new();
-            let mut resets_at = i64::MAX;
-            for window in [snapshot.primary, snapshot.secondary].into_iter().flatten() {
-                if !(0.0..=100.0).contains(&window.used_percent) {
+            let result: io::Result<_> = async {
+                let runtime = self.thread_manager.runtime_auth_for_workspace(&config, &manager)?;
+                let client = BackendClient::from_auth_with_runtime(
+                    &config.chatgpt_base_url,
+                    &auth,
+                    manager.http_client_factory(),
+                    runtime.as_ref(),
+                    &Default::default(),
+                ).await.map_err(|_| unavailable())?;
+                let (snapshot, eligible) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    client.chat_usage_with_eligibility(&account, &user),
+                ).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+                if !manager.chat_workspace_accepts_plan(snapshot.plan_type) {
                     return Err(unavailable());
                 }
-                eligible &= window.used_percent < 100.0;
-                resets_at = resets_at.min(window.resets_at.unwrap_or_default());
-                usage.push(window.used_percent as u8);
+                let mut eligible = eligible && snapshot.spend_control_reached != Some(true)
+                    && !snapshot.individual_limit.is_some_and(|limit| limit.remaining_percent <= 0);
+                let mut usage = Vec::new();
+                let mut resets_at = i64::MAX;
+                for window in [snapshot.primary, snapshot.secondary].into_iter().flatten() {
+                    if !(0.0..=100.0).contains(&window.used_percent) {
+                        return Err(unavailable());
+                    }
+                    eligible &= window.used_percent < 100.0;
+                    resets_at = resets_at.min(window.resets_at.unwrap_or_default());
+                    usage.push(window.used_percent as u8);
+                }
+                usage.sort_unstable_by(|a, b| b.cmp(a));
+                let peak = *usage.first().ok_or_else(unavailable)?;
+                let score = eligible.then_some((peak, usage.get(1).copied().unwrap_or(0)));
+                Ok((score, resets_at))
+            }.await;
+            if let Some(slot) = &slot {
+                *slot.value.lock().await = match &result {
+                    Ok((score, reset)) if *reset > chrono::Utc::now().timestamp() => Some(ChatUsage {
+                        checked: std::time::Instant::now(),
+                        resets_at: *reset,
+                        base_url: config.chatgpt_base_url.clone(),
+                        score: *score,
+                    }),
+                    _ => None,
+                };
             }
-            usage.sort_unstable_by(|a, b| b.cmp(a));
-            let peak = *usage.first().ok_or_else(unavailable)?;
-            let score = eligible.then_some((peak, usage.get(1).copied().unwrap_or(0)));
-            if let Some(entry) = slot.as_deref_mut()
-                && resets_at > chrono::Utc::now().timestamp()
-            {
-                *entry = Some(ChatUsage {
-                    checked: std::time::Instant::now(),
-                    resets_at,
-                    base_url: config.chatgpt_base_url.clone(),
-                    score,
-                });
-            }
+            let (score, _) = result?;
             score.ok_or_else(unavailable)
         })
     }

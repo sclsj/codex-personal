@@ -61,6 +61,7 @@ saveSetup(true);
 const history = new Map();
 const usageReads = [];
 let delayUsage = 0;
+let holdUsage;
 const usage = {
   personal: [1, 94], business: [49, 9], studio: [0, 2, 'wrong-user'],
   office: [3, 100], east: [18, 21], west: [0, 1, 'blocked'],
@@ -123,6 +124,7 @@ const backend = createServer(async (req, res) => {
       assert.equal(req.headers['x-openai-codex-luna-reserve'], undefined);
       usageReads.push(a);
       if (delayUsage) await sleep(delayUsage);
+      if (holdUsage) await holdUsage;
       const [primary, secondary, fault] = usage[a];
       if (fault === 'unavailable') return send(res, 503, {});
       const window = (used_percent, limit_window_seconds) => ({
@@ -733,8 +735,19 @@ try {
   assert.equal(await appServer('workspaces','--prepare'),'true');
   assert.equal((await select(await create())).workspace,'studio');
   assert.equal(usageReads.length,2);
-  usage.studio=[100,2,'blocked'];
-  assert.equal(await appServer('workspaces','--prepare'),'true');
+  let releaseUsage;
+  holdUsage = new Promise(resolve => { releaseUsage = resolve; });
+  const refresh = call('account/chatProfiles/prepare', {});
+  try {
+    await until(() => usageReads.length === 4, 'periodic refresh started');
+    const duringRefresh = await create();
+    assert.equal((await select(duringRefresh)).workspace,'studio','a valid reading stays available during refresh');
+    usage.studio=[100,2,'blocked'];
+  } finally {
+    holdUsage = undefined;
+    releaseUsage();
+  }
+  assert((await refresh).prepared);
   assert.equal((await select(await create())).workspace,'business');
   assert.equal(usageReads.length,4);
   usage.studio=[1,2];

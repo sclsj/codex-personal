@@ -580,27 +580,27 @@ impl AuthManager {
         self.load_chat_workspace(thread, inherit, requested, ephemeral, false).await
     }
 
-    /// Speculative checks have no conversation, workspace assignment, model, or prompt.
+    /// Speculative checks have no conversation, workspace assignment or prompt.
     /// Reopen credentials and apply the current allowlist again at actual send time.
-    pub async fn prepare_chat_profiles(self: &Arc<Self>) -> io::Result<bool> {
+    pub async fn prepare_chat_profiles(self: &Arc<Self>) -> io::Result<Option<Arc<Self>>> {
         let native = self.native_profile_settings().await?;
         if native.verification_cache_seconds == 0 || native.usage_cache_seconds == 0
             || self.has_external_auth() || self.has_chat_workspace()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(settings) = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?
             .filter(|s| s.enabled && !s.auto_select.is_empty())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let owner = self.auth_cached().and_then(|auth| auth.get_chatgpt_user_id())
             .filter(|id| valid_id(id)).ok_or_else(|| denied("Missing managed chat owner"))?;
         // A periodic refresh must not return the about-to-expire entry. Keep the
         // short, on-demand preparation policy for existing installations.
         let reuse = native.usage_cache_seconds <= 15;
-        self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse).await?;
-        Ok(true)
+        let (candidate, _) = self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse).await?;
+        Ok(Some(candidate))
     }
 
     /// Only fresh root chats may choose by usage. Resumes, inherited histories
