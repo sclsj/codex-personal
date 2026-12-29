@@ -307,8 +307,15 @@ try {
   throw error;
 } finally {
   for (const socket of sockets) socket.close();
-  child.kill('SIGTERM');
+  // The server may still flush SQLite files while it drains its clients.
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+    await exited;
+    clearTimeout(deadline);
+  }
   backend.closeAllConnections();
   backend.close();
-  rmSync(home, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true, maxRetries: 3 });
 }
