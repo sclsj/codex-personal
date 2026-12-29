@@ -81,3 +81,49 @@ async fn matching_etag_cannot_renew_a_different_identity_or_catalog() {
         assert_eq!(actual, stored);
     }
 }
+
+#[tokio::test]
+async fn chat_profiles_do_not_evict_each_other_or_the_desktop_catalog() {
+    let home = tempdir().unwrap();
+    let default = ModelCatalogSettings::disk(home.path().to_path_buf());
+    let mut first = default.clone();
+    first.scope_chat_cache("first");
+    let mut second = default.clone();
+    second.scope_chat_cache("second");
+    let mut child = first.clone();
+    child.cache = child
+        .cache
+        .unwrap()
+        .for_originator(ModelCatalogOriginator::Chat);
+    child.scope_chat_cache("first");
+    let version = crate::client_version_to_whole();
+    let partitions = [default, first, second, child];
+    for (index, settings) in partitions.iter().enumerate() {
+        let entry = ModelsCacheEntry {
+            fetched_at: Utc::now(),
+            etag: None,
+            client_version: Some(version.clone()),
+            identity: Some(index.to_string()),
+            models: Vec::new(),
+        };
+        settings
+            .cache
+            .as_ref()
+            .unwrap()
+            .store(&entry)
+            .await
+            .unwrap();
+    }
+    for (index, settings) in partitions.iter().enumerate() {
+        let cache = settings.cache.as_ref().unwrap();
+        let entry = cache.load(&version).await.unwrap().unwrap();
+        assert_eq!(entry.identity, Some(index.to_string()));
+        assert_eq!(cache.load("other-version").await.unwrap(), None);
+    }
+    let mut disabled = ModelCatalogSettings::default();
+    disabled.scope_chat_cache("first");
+    assert!(disabled.cache.is_none());
+    let mut invalid = ModelCatalogSettings::disk(home.path().to_path_buf());
+    invalid.scope_chat_cache("../other");
+    assert!(invalid.cache.is_none());
+}

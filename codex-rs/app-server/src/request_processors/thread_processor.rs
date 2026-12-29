@@ -509,7 +509,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) config_manager: ConfigManager,
     pub(super) thread_store: Arc<dyn ThreadStore>,
     pub(crate) pending_thread_unloads: PendingThreadUnloads,
-    pub(super) thread_state_manager: ThreadStateManager,
+    pub(crate) thread_state_manager: ThreadStateManager,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<Semaphore>,
     pub(super) thread_goal_processor: ThreadGoalRequestProcessor,

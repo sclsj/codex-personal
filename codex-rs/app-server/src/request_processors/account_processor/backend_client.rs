@@ -13,10 +13,13 @@ impl AccountRequestProcessor {
     ) -> BoxFuture<'a, Result<BackendClient, JSONRPCErrorError>> {
         Box::pin(async move {
             let config = self.load_latest_config().await;
-            let runtime = self
-                .thread_manager
-                .runtime_auth_for_config(&config)
-                .map_err(|error| internal_error(error.to_string()))?;
+            let runtime = if self.auth_manager.has_chat_workspace() {
+                self.thread_manager
+                    .runtime_auth_for_workspace(&config, &self.auth_manager)
+            } else {
+                self.thread_manager.runtime_auth_for_config(&config)
+            }
+            .map_err(|error| internal_error(error.to_string()))?;
             BackendClient::from_auth_with_runtime(
                 config.chatgpt_base_url.clone(),
                 auth,

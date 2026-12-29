@@ -375,6 +375,7 @@ impl CatalogSource {
 /// Cache policy and live feature state shared by catalogs with different request credentials.
 #[derive(Clone, Debug, Default)]
 pub struct ModelCatalogSettings {
+    disk_home: Option<PathBuf>,
     cache: Option<Arc<dyn ModelsCache>>,
     pub api_key_model_discovery_default: bool,
     // Before the host publishes a live change, each thread uses its configured default.
@@ -383,10 +384,32 @@ pub struct ModelCatalogSettings {
 
 impl ModelCatalogSettings {
     pub fn disk(codex_home: PathBuf) -> Self {
-        Self::with_cache(Arc::new(FileModelsCache::new(
-            codex_home.join(MODEL_CACHE_FILE),
-            DEFAULT_MODEL_CACHE_TTL,
-        )))
+        Self {
+            disk_home: Some(codex_home.clone()),
+            ..Self::with_cache(Arc::new(FileModelsCache::new(
+                codex_home.join(MODEL_CACHE_FILE),
+                DEFAULT_MODEL_CACHE_TTL,
+            )))
+        }
+    }
+
+    // Select the file once, before for_originator derives any child partition.
+    // Provider and auth identity, version and freshness checks still apply on load.
+    // Leave host-supplied and disabled cache policies alone.
+    fn scope_chat_cache(&mut self, workspace: &str) {
+        let Some(home) = self.disk_home.take() else {
+            return;
+        };
+        let valid = (1..=64).contains(&workspace.len())
+            && workspace
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+        self.cache = valid.then(|| {
+            Arc::new(FileModelsCache::new(
+                home.join(format!("models_cache.workspace-{workspace}.json")),
+                DEFAULT_MODEL_CACHE_TTL,
+            )) as Arc<dyn ModelsCache>
+        });
     }
 
     pub fn with_cache(cache: Arc<dyn ModelsCache>) -> Self {
@@ -474,10 +497,13 @@ impl OpenAiModelsManager {
     }
 
     pub fn with_settings(
-        settings: ModelCatalogSettings,
+        mut settings: ModelCatalogSettings,
         endpoint_client: Arc<dyn ModelsEndpointClient>,
         auth_manager: Option<Arc<AuthManager>>,
     ) -> Self {
+        if let Some(workspace) = auth_manager.as_ref().and_then(|auth| auth.chat_workspace()) {
+            settings.scope_chat_cache(&workspace);
+        }
         Self {
             originator_managers: std::sync::Mutex::new(HashMap::new()),
             catalog_updates: watch::Sender::new(None),

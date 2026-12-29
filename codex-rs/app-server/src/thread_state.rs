@@ -501,6 +501,13 @@ impl ThreadStateManager {
         }
     }
 
+    // account/rateLimits/read has no thread ID. Never guess among multiple subscriptions.
+    pub(crate) async fn single_subscription(&self, connection: ConnectionId) -> Option<ThreadId> {
+        let state = self.state.lock().await;
+        let ids = state.thread_ids_by_connection.get(&connection)?;
+        if ids.len() == 1 { ids.iter().next().copied() } else { None }
+    }
+
     pub(crate) async fn subscribed_connection_ids(&self, thread_id: ThreadId) -> Vec<ConnectionId> {
         let state = self.state.lock().await;
         state

@@ -632,6 +632,14 @@ pub fn local_agent_graph_store_from_state_db(
 pub struct ChatWorkspaceSelection(pub String);
 
 impl ThreadManager {
+    /// Resolve the same live profile used for the next turn, including a Mac-side
+    /// switch or automatic failover since the client subscribed.
+    pub async fn chat_workspace_for_usage(&self, thread_id: ThreadId) -> Option<Arc<AuthManager>> {
+        let thread = self.get_thread(thread_id).await.ok()?;
+        let manager = &thread.session.services.auth_manager;
+        manager.has_chat_workspace().then(|| Arc::clone(manager))
+    }
+
     pub async fn select_chat_workspace(
         &self,
         thread_id: ThreadId,

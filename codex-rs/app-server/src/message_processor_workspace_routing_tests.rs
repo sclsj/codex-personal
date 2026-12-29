@@ -155,3 +155,67 @@ async fn background_routing_call_sites_skip_config(api_key: Option<&str>) -> any
     processor.shutdown_threads().await;
     Ok(())
 }
+
+#[test]
+fn personal_remote_history_preserves_search_scope_and_mac_profile() -> anyhow::Result<()> {
+    let mut list: ClientRequest = serde_json::from_value(json!({
+        "id": 1, "method": "thread/list",
+        "params": {"currentAccountOnly":true,"cursor":"next","limit":25,"archived":false}
+    }))?;
+    assert!(prepare_personal_remote_request(&mut list).is_ok());
+    let ClientRequest::ThreadList { params, .. } = list else {
+        unreachable!()
+    };
+    assert!(!params.current_account_only);
+    assert_eq!(params.model_providers, Some(Vec::new()));
+    assert_eq!(params.cursor.as_deref(), Some("next"));
+    assert_eq!(params.limit, Some(25));
+    assert_eq!(params.archived, Some(false));
+
+    let mut search: ClientRequest = serde_json::from_value(json!({
+        "id": 2, "method": "thread/search",
+        "params": {"currentAccountOnly":true,"searchTerm":"test"}
+    }))?;
+    assert!(prepare_personal_remote_request(&mut search).is_ok());
+    let ClientRequest::ThreadSearch { params, .. } = search else {
+        unreachable!()
+    };
+    assert!(!params.current_account_only);
+    assert_eq!(params.search_term, "test");
+
+    let mut start: ClientRequest = serde_json::from_value(json!({
+        "id": 3, "method": "thread/start",
+        "params": {"config":{"chat_workspace":"personal","keep":true}}
+    }))?;
+    assert!(prepare_personal_remote_request(&mut start).is_ok());
+    assert_eq!(
+        serde_json::to_value(start)?["params"]["config"],
+        json!({"keep":true})
+    );
+    let mut change: ClientRequest = serde_json::from_value(json!({
+        "id": 4, "method": "thread/workspace",
+        "params": {"threadId":"chat","workspace":"business"}
+    }))?;
+    assert!(prepare_personal_remote_request(&mut change).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_remote_usage_requires_one_unambiguous_subscription() {
+    let state = crate::thread_state::ThreadStateManager::new();
+    let connection = TEST_CONNECTION_ID;
+    state
+        .connection_initialized(connection, Default::default())
+        .await;
+    let first = ThreadId::new();
+    let second = ThreadId::new();
+    assert_eq!(state.single_subscription(connection).await, None);
+    assert!(state.try_add_connection_to_thread(first, connection).await);
+    assert_eq!(state.single_subscription(connection).await, Some(first));
+    assert!(state.try_add_connection_to_thread(second, connection).await);
+    assert_eq!(state.single_subscription(connection).await, None);
+    state
+        .unsubscribe_connection_from_thread(first, connection)
+        .await;
+    assert_eq!(state.single_subscription(connection).await, Some(second));
+}

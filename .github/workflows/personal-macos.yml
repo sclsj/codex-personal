@@ -59,6 +59,10 @@ jobs:
             ~/.cargo/git/db
             codex-rs/target/debug
           key: personal-tests-macos-15-arm64-v1-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/Cargo.lock', 'codex-rs/.cargo/config.toml', '.cargo/config.toml') }}
+      - name: Test per-profile model catalog isolation
+        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-models-manager --lib -- cache_identity_tests
+      - name: Check Personal relay history and quota scope
+        run: cargo test --config "$RUNNER_TEMP/v8.toml" --locked -p codex-app-server --lib -- personal_remote_
       - name: Test core wait bounds, output collection and quota state
         run: |
           unset NO_COLOR TERM_PROGRAM

@@ -18,7 +18,7 @@ function sidebar(source, change, rail) {
       const api=globalThis.personalChatAccounts;
       const controls=accountControls(d), state=controls.useAccounts(id);
       if(!api || id===undefined || !globalThis.desktopChatStartReady) return fallback;
-      if(state?.info?.enabled) return (0,r.jsx)(controls.Rail,{state,compact,NativeGauge:NativeProfileGauge},id??"new");
+      if(state?.info?.enabled) return (0,r.jsx)(controls.Rail,{state,compact,NativeGauge:NativeProfileGauge});
       if(!state?.info) return fallback;
       return (0,r.jsx)(chatPicker,{React:d,id,compact,fallback,api},id??"new");
     }
@@ -28,6 +28,37 @@ function sidebar(source, change, rail) {
   const expanded = "leading:(0,r.jsx)(tV,{}),trailing:";
   source = change(source, expanded, 'leading:(0,r.jsxs)("div",{style:{display:"flex",alignItems:"center",gap:4,minWidth:0},children:[(0,r.jsx)("div",{style:{minWidth:0,flex:1},children:(0,r.jsx)(tV,{})}),(0,r.jsx)(DesktopAccounts,{})]}),trailing:');
   return source + "\n" + [chatPicker,chatRoute,accountControls].join("\n") + "\n";
+}
+
+// Apply a stable partition to the already-sorted project keys, before the
+// sidebar slices collapsed projects. Subscribe to the same signals as the rows.
+function desktopProjectOrder(keys, status) {
+  const waiting=[], running=[], rest=[];
+  for (const key of keys) {
+    const state=status(key);
+    if (state==="input" || state==="approval" || state==="waiting") waiting.push(key);
+    else if (state==="active") running.push(key);
+    else rest.push(key);
+  }
+  return waiting.length || running.length ? waiting.concat(running,rest) : keys;
+}
+
+function projects(source, change) {
+  const start="er=er.map(e=>{let t=z({getRecencyAt:F,items:e.threadKeys";
+  source=change(source,start,`
+    const desktopProjectSort=opts=>{
+      const keys=z(opts);
+      if (U==="manual" || e==="chatgpt") return keys;
+      return desktopProjectOrder(keys,key=>{
+        const state=(0,S.Rc)(t,key);
+        if (state!=="active") return state;
+        const flags=t(S.ST).byKey.get(key)?.summary?.threadRuntimeStatus?.activeFlags;
+        return flags?.some(v=>v==="waitingOnApproval"||v==="waitingOnUserInput")?"waiting":state;
+      });
+    };
+    `+start.replace("t=z(","t=desktopProjectSort("));
+  const pinned="ep=en.flatMap(e=>z({getRecencyAt:F,items:e.threadKeys";
+  return change(source,pinned,pinned.replace("e=>z(","e=>desktopProjectSort("))+"\n"+desktopProjectOrder.toString()+"\n";
 }
 
 function creation(source, change) {
@@ -52,13 +83,14 @@ function composer(source, change) {
   source = change(source, "submitDisabledReasons:a6,", "submitDisabledReasons:ownerReasons,");
   const before = "let{imageGenerationLimit:iw,isUsageBannerEnabled:ix,";
   source = change(source, before, `
-    const desktopId=localProfileTarget(rO.hostId,rR,lz.value,rC,r4||ry||lX||r7==="cloud");
+    const desktopId=localProfileTarget(rO.hostId,rR,lz.value,rC,r4||lX||r7==="cloud");
     const desktopUI=accountControls(p), desktopState=desktopUI.useAccounts(desktopId);
-    const desktopManaged=!!desktopState?.info?.enabled && (desktopId===null || !!desktopState.info.current || !!desktopState.info.saved);
-    // The router can point at the next chat before its composer and daemon state catch up. Don't present the global account's recovery offer during that gap.
-    const desktopLocalView=!!globalThis.personalChatAccounts?.meters && rO.hostId==="local" && !r4 && !ry && !lX && r7!=="cloud" &&
-      (lz.value.kind==="new" || lz.value.kind==="local" && lz.value.placement!=="side") && rR && chatRoute(rR)!==undefined;
-    const desktopOwnsRecovery=desktopManaged || desktopLocalView && desktopState?.info?.enabled!==false && !desktopState?.unavailable;
+    const desktopManaged=desktopId!==undefined && !!desktopState?.info?.enabled;
+    // Suppression is independent of account discovery and route transitions.
+    // Only the exact pane's verified quota proof below may unblock a send.
+    const desktopLocalView=!!globalThis.personalChatAccounts?.meters && (rO.hostId??"local")==="local" && !r4 && !lX && r7!=="cloud" &&
+      (lz.value.kind==="new" || lz.value.kind==="local");
+    const desktopOwnsRecovery=desktopManaged || desktopLocalView && desktopState?.info?.enabled!==false;
     const ownerLimited=!!ownerReasons?.split(",").includes("usage-limit");
     const scopedQuota=useChatQuota(p,ownerLimited?desktopId:undefined);
     const desktopCurrent=desktopManaged?desktopUI.current(desktopState):null;
@@ -70,24 +102,29 @@ function composer(source, change) {
   ` + before);
   source = change(source, "S=(0,s.Ul)(tD.U),A=g??null", "S=(0,s.Ul)(tD.U)&&!scopedQuota,A=g??null");
   source = change(source, "let xr=ix&&null==sp;", `
-    const ownerOffer=ownerLimited || iI?.rate_limit_upsell?.metadata?.is_premium_recovery===true || iI?.rate_limit?.allowed===false && iI?.rate_limit_upsell?.ctas?.some(cta=>cta.action==="new_chat");
-    let xr=ix&&null==sp&&(iw!=null || !(scopedQuota||desktopLimited||desktopOwnsRecovery&&ownerOffer));
+    let xr=ix&&null==sp&&(iw!=null || !(scopedQuota||desktopOwnsRecovery));
   `);
   // The native local model control independently consults the owner's Instant recovery offer. Share the exact chat ID through React, including portaled controls, without changing the global account query.
   const picker = "function ru(e){let t,n=(0,a.c)(3);if(!(0,s._U)(rc,e.conversationId))";
   source = change(source, picker, `
     const DesktopQuotaChat=p.createContext(null);
+    function DesktopRecovery(){
+      const account=p.useContext(DesktopQuotaChat);
+      if (!account) return null;
+      if (account.state) return (0,o.jsx)(account.ui.Recovery,{state:account.state,limited:account.limited,checking:account.checking});
+      return account.checking?(0,o.jsx)(account.ui.Loading,{}):null;
+    }
     function DesktopAccountStrip(){
       const account=p.useContext(DesktopQuotaChat);
       return account?.state?.info?.enabled?(0,o.jsx)(account.ui.Strip,{state:account.state}):null;
     }
     function ru(e){let t,n=(0,a.c)(3),scopedId=p.useContext(DesktopQuotaChat)?.id;
     if(!(0,s._U)(rc,e.conversationId)||(scopedId!=null&&scopedId===e.conversationId))`);
-  source = change(source, "ai=ak[768],ai}function fv", "ai=ak[768],(0,o.jsx)(DesktopQuotaChat.Provider,{value:desktopOwnsRecovery?{id:rC,ui:desktopUI,state:desktopManaged?desktopState:null}:null,children:ai})}function fv");
+  source = change(source, "ai=ak[768],ai}function fv", "ai=ak[768],(0,o.jsx)(DesktopQuotaChat.Provider,{value:desktopOwnsRecovery?{id:rC,ui:desktopUI,state:desktopManaged?desktopState:null,limited:desktopLimited,checking:ownerLimited&&!scopedQuota&&!desktopLimited}:null,children:ai})}function fv");
   source = change(source, "leadingActions:nY,modelControl:Q,", "leadingActions:(0,o.jsxs)(o.Fragment,{children:[nY,(0,o.jsx)(DesktopAccountStrip,{})]}),modelControl:Q,");
   const surface = 'ref:f1,className:"relative",children:[';
-  source = change(source, surface, surface + 'desktopManaged?(0,o.jsx)(desktopUI.Recovery,{state:desktopState,limited:desktopLimited}):null,');
+  source = change(source, surface, surface.replace("ref:f1,",'ref:f1,"data-profile-composer":true,') + '(0,o.jsx)(DesktopRecovery,{}),');
   return source + "\n" + [chatRoute,localProfileTarget,useChatQuota,accountControls].join("\n") + "\n";
 }
 
-module.exports = { sidebar, creation, composer };
+module.exports = { sidebar, creation, composer, projects, desktopProjectOrder };

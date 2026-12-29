@@ -724,6 +724,22 @@ try {
   usage.studio=[1,2];
   await stop();
   console.log('PASS simultaneous send, live allowlist, expiry, invalid usage and credential replacement');
+  // Refresh a long-lived snapshot before expiry, then use it without another read.
+  writeFileSync(nativeSettings, JSON.stringify({...warmSettings, auto_failover:false, usage_cache_seconds:60}));
+  await boot();
+  usage.business=[20,2];
+  usage.studio=[1,2];
+  usageReads.length=0;
+  assert.equal(await appServer('workspaces','--prepare'),'true');
+  assert.equal((await select(await create())).workspace,'studio');
+  assert.equal(usageReads.length,2);
+  usage.studio=[100,2,'blocked'];
+  assert.equal(await appServer('workspaces','--prepare'),'true');
+  assert.equal((await select(await create())).workspace,'business');
+  assert.equal(usageReads.length,4);
+  usage.studio=[1,2];
+  await stop();
+  console.log('PASS periodic preparation observes a new denial and reuses the refreshed quota on send');
   // A separate Plus session can authenticate remote control without changing the model owner.
   writeFileSync(nativeSettings, JSON.stringify({remote_control_plus:'personal'}));
   login(join(dir,'personal'),'personal',generation.personal);

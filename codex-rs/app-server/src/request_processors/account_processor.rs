@@ -220,6 +220,16 @@ impl AccountRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    // Only used for read-only account RPCs. Never share the owner's routing cache
+    // or publish a login change to the local desktop.
+    pub(crate) fn for_profile_read(&self, manager: Arc<AuthManager>) -> Self {
+        let mut scoped = self.clone();
+        scoped.auth_manager = manager;
+        scoped.workspace_routing = Arc::default();
+        scoped.workspace_routing_fetches = Arc::default();
+        scoped
+    }
+
     pub(crate) async fn get_account_rate_limits(
         &self,
         params: Option<GetAccountRateLimitsParams>,

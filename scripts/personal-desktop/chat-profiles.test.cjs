@@ -47,7 +47,7 @@ test("only configured Auto drafts prepare, and concurrent windows share the work
   assert.equal(await handle(null, "prepare", null), false);
   assert.equal(calls.length, 1);
 });
-test("a visible Auto composer warms without waiting, polling or sending draft text", async () => {
+test("visible panes share periodic preparation without sending draft text", async () => {
   const { accountControls } = require("./chat-profiles-view.cjs");
   const win = new EventTarget(), doc = Object.assign(new EventTarget(), {
     hidden:false, documentElement:{lang:"en"}, createElement:()=>({}), head:{append(){}}
@@ -73,7 +73,7 @@ test("a visible Auto composer warms without waiting, polling or sending draft te
     assert.ok(snapshot().meters);
     assert.deepEqual(requests,[[]]);
     doc.dispatchEvent(new Event("input"));
-    now+=12000;
+    now+=13000;
     doc.hidden=true;
     doc.dispatchEvent(new Event("input"));
     doc.hidden=false;
@@ -83,12 +83,12 @@ test("a visible Auto composer warms without waiting, polling or sending draft te
     await snapshot().choose(null);
     assert.equal(requests.length,2);
   } finally { dispose(); }
-  now+=12000;
+  now+=13000;
   controls.useAccounts(id);
   await new Promise(resolve=>setImmediate(resolve));
   doc.dispatchEvent(new Event("input"));
   dispose();
-  assert.equal(requests.length,2);
+  assert.equal(requests.length,3);
 });
 test("same organization requires a distinct verified account identity", () => {
   const profile = profiles(config)[1];
@@ -333,7 +333,7 @@ test("discard readings after an in-flight move or a config edit", async t => {
     assert.equal(await send({}, "quota", id, null), null);
   }
 });
-test("only the regular local composer for the exact route uses scoped usage", () => {
+test("main panes require an exact route and side panes use their own local chat ID", () => {
   const local = { pathname: "/local/" + id };
   const main = { kind: "local", placement: "main" };
   const check = (patch = {}) => {
@@ -342,7 +342,13 @@ test("only the regular local composer for the exact route uses scoped usage", ()
   };
   assert.equal(check(), id);
   assert.equal(check({ route: { pathname:"/" }, scope: { kind:"new" }, conversation: null }), null);
-  for (const patch of [{host:"durable"}, {remote:true}, {conversation:"other"}, {scope:{...main,placement:"side"}}, {route:{pathname:"/c/"+id}}, {route:{pathname:"/"}}, {reasons:"reserve-limit"}, {reasons:"model-usage-limit"}]) assert.equal(check(patch), undefined);
+  const side={...main,placement:"side"};
+  const other="aaaaaaaa-2222-3333-4444-555555555555";
+  assert.equal(check({scope:side,conversation:other}),other);
+  assert.equal(check({scope:side,conversation:null}),undefined);
+  assert.equal(check({scope:side,conversation:"invalid"}),undefined);
+  assert.equal(check({scope:side,conversation:other,remote:true}),undefined);
+  for (const patch of [{host:"durable"}, {remote:true}, {conversation:"other"}, {route:{pathname:"/c/"+id}}, {route:{pathname:"/"}}, {reasons:"reserve-limit"}, {reasons:"model-usage-limit"}]) assert.equal(check(patch), undefined);
   assert.deepEqual(profileDraft("local", {}, { enabled:true, choice:null }), { enabled:true, choice:null });
   assert.equal(profileDraft("local", {sideConversation:{}}, { enabled:true }), null);
 });
@@ -350,7 +356,7 @@ test("the adapted composer preserves unrelated restrictions and shares verified 
   const input = `
     const a={c:()=>[]},s={_U:()=>true},rc={},o={jsx:(tag,props)=>props};
     function ru(e){let t,n=(0,a.c)(3);if(!(0,s._U)(rc,e.conversationId))return "model-menu";return "instant"}
-    function wrapper(desktopManaged,desktopId,ak){let ai,desktopUI,desktopState,desktopOwnsRecovery=desktopManaged,rC=desktopId;return ai=ak[768],ai}function fv(){}
+    function wrapper(desktopManaged,desktopId,ak){let ai,desktopUI,desktopState,desktopOwnsRecovery=desktopManaged,rC=desktopId,ownerLimited=false,scopedQuota=false,desktopLimited=false;return ai=ak[768],ai}function fv(){}
     function footer(nY,Q){return {leadingActions:nY,modelControl:Q,}}
     function surface(f1,desktopManaged,desktopUI,desktopState,desktopLimited){return {ref:f1,className:"relative",children:[]}}
     function render(e) {
@@ -374,7 +380,10 @@ test("the adapted composer preserves unrelated restrictions and shares verified 
   assert.deepEqual(verify(), ["reserve-limit,usage-limit,environment-busy",true,true]);
   sandbox.state={info:{enabled:true},meters:{owner:"business"},choice:"business",reading:{denied:true,until:Date.now()+5000}};
   assert.deepEqual(verify(), ["reserve-limit,usage-limit,environment-busy",true,false]);
-  assert.equal(sandbox.surface(null,true,{Recovery:true},sandbox.state,true).children[0].limited,true);
+  const mount=sandbox.surface(null,true,{Recovery:true},sandbox.state,true);
+  assert.equal(mount["data-profile-composer"],true);
+  sandbox.context={ui:{Recovery:true},state:sandbox.state,limited:true};
+  assert.equal(sandbox.DesktopRecovery().limited,true);
   sandbox.state.busy=true;
   assert.match(verify()[0],/profile-switch-pending/);
   const model = conversationId => sandbox.ru({ conversationId });
@@ -517,7 +526,7 @@ test("conversation navigation never paints the BU recovery banner on TJ while st
     function surface(f1,desktopManaged,desktopUI,desktopState,desktopLimited){return {ref:f1,className:"relative",children:[]}}
     function frame(e) {
       const {submitDisabledReasons:a6,other}=e;
-      const rO={hostId:e.host??"local"},rR={pathname:"/local/"+e.route},lz={value:{kind:"local",placement:"main"}},rC=e.shown,r4=false,ry=false,lX=false,r7="local";
+      const rO={hostId:e.host??"local"},rR={pathname:"/local/"+e.route},lz={value:{kind:"local",placement:e.side?"side":"main"}},rC=e.shown,r4=false,ry=!!e.side,lX=false,r7="local";
       let{imageGenerationLimit:iw,isUsageBannerEnabled:ix,sendBlocked:iA}=(()=>{
         const s={Ul:()=>true},tD={},g=null,S=(0,s.Ul)(tD.U),A=g??null;
         return {imageGenerationLimit:e.image,isUsageBannerEnabled:true,sendBlocked:S}
@@ -531,7 +540,10 @@ test("conversation navigation never paints the BU recovery banner on TJ while st
   vm.runInNewContext(composer(input,change),sandbox);
   const prev="aaaaaaaa-2222-3333-4444-555555555555";
   const frame=patch=>sandbox.frame({route:id,shown:id,submitDisabledReasons:"usage-limit",reading:{rate_limit:{allowed:false},rate_limit_upsell:{metadata:{is_premium_recovery:true}}},...patch});
-  const pending=[frame({shown:prev}),frame({})];
+  const pending=[frame({shown:prev}),frame({}),frame({side:true,shown:prev}),frame({route:"unknown",reading:null})];
+  assert.equal(frame({submitDisabledReasons:"",reading:null}).children.legacy,false);
+  sandbox.state={unavailable:true};
+  pending.push(frame({side:true}));
   sandbox.state={info:{enabled:true,current:null}};
   pending.push(frame({}));
   sandbox.state={info:{enabled:true,current:"studio"},meters:{owner:"business"}};
@@ -542,6 +554,10 @@ test("conversation navigation never paints the BU recovery banner on TJ while st
   }
   sandbox.proof={id,choice:null,until:Date.now()+5000};
   assert.equal(frame({}).children.reason,"");
+  assert.equal(frame({side:true,shown:prev}).children.reason,"usage-limit");
+  sandbox.proof={id:prev,choice:null,until:Date.now()+5000};
+  assert.equal(frame({side:true,shown:prev}).children.reason,"");
+  assert.equal(frame({}).children.reason,"usage-limit");
   assert.equal(frame({}).children.legacy,false);
   assert.equal(frame({image:{type:"image"}}).children.legacy,true);
   sandbox.proof=null;
@@ -551,4 +567,46 @@ test("conversation navigation never paints the BU recovery banner on TJ while st
   sandbox.state.info.enabled=false;
   assert.equal(frame({}).children.legacy,true);
   assert.equal(frame({host:"durable"}).children.legacy,true);
+});
+
+test("project priority keeps recency ties and does not mutate source or promote unread errors",()=>{
+  const { desktopProjectOrder }=require("./chat-profiles-adapter.cjs");
+  const keys=Object.freeze(["idle","working","read","approve","running","ask","error","wait"]);
+  const states={working:"active",running:"active",approve:"approval",ask:"input",read:"unread",error:"error",wait:"waiting"};
+  assert.deepEqual(desktopProjectOrder(keys,k=>states[k]),["approve","ask","wait","working","running","idle","read","error"]);
+  states.working="idle";
+  assert.deepEqual(desktopProjectOrder(keys,k=>states[k]).slice(0,5),["approve","ask","wait","running","idle"]);
+  assert.equal(desktopProjectOrder(keys,()=>"idle"),keys);
+});
+
+test("meters, quota and picker share a minute per account across panes and coalesce refreshes",async t=>{
+  const {dir}=await fixture(t);
+  const now=Date.now;
+  let at=now(), calls=0, fail=false;
+  Date.now=()=>at;
+  t.after(()=>{Date.now=now});
+  const handle=bridge(dir,null,async()=>"studio",async(_home,_config,p)=>{
+    calls++;
+    await new Promise(resolve=>setImmediate(resolve));
+    return fail?null:reading(snapshot(p),p);
+  });
+  const read=()=>Promise.all([handle(null,"meters"),handle(null,"quota",id,null),handle(null,"usage")]);
+  const [initial,proof]=await read();
+  assert.equal(calls,2);
+  assert.equal(proof.until,at+60000);
+  assert.equal(initial.entries[1].until,proof.until);
+  at+=50000;
+  await read();
+  assert.equal(calls,2);
+  at+=5000;
+  fail=true;
+  assert.deepEqual((await read())[1],proof);
+  assert.equal(calls,4);
+  at+=5100;
+  assert.equal((await read())[1],null);
+  assert.equal(calls,4);
+  at+=3100;
+  fail=false;
+  assert.ok((await read())[1].until>at);
+  assert.equal(calls,6);
 });

@@ -28,9 +28,13 @@ function applyChatAccount(start, name) {
   start.request = { ...start.request, config: { ...start.request.config, chat_workspace: name } };
 }
 
-// Only the regular, visible local Codex composer can use a different account. Keep cached views and side conversations separate.
+// A split pane owns its own ID. Never infer that ID from the main pane URL.
 function localProfileTarget(host, route, scope, conversation, remote) {
-  if (host !== "local" || remote || !route) return undefined;
+  if (host !== "local" || remote) return undefined;
+  if (scope.kind === "local" && scope.placement === "side") {
+    return conversation && chatRoute({pathname:"/local/"+conversation})===conversation ? conversation : undefined;
+  }
+  if (!route) return undefined;
   const id = chatRoute(route);
   if (id === null && scope.kind === "new" && conversation == null) return null;
   if (id && scope.kind === "local" && scope.placement !== "side" && id === conversation) return id;
@@ -61,12 +65,12 @@ function useChatQuota(React, id) {
       const result = await api.quota(id, choice).catch(() => null);
       if (stopped || seq !== generation) return;
       const ttl = result?.until - Date.now();
-      const valid = Number.isFinite(ttl) && ttl > 0 && ttl <= 30000;
+      const valid = Number.isFinite(ttl) && ttl > 0 && ttl <= 60000;
       clearTimeout(expiry);
       setProof(valid ? { id, choice, until: result.until } : null);
       if (valid) expiry = setTimeout(() => setProof(null), ttl);
       // Refresh ahead of expiry so a normal usage poll doesn't replace an open model menu with the main login's locked picker.
-      timer = setTimeout(() => refresh(false), valid ? ttl > 5000 ? ttl - 4500 : ttl + 10 : 5000);
+      timer = setTimeout(() => refresh(false), valid ? ttl > 6000 ? ttl - 5500 : ttl + 10 : 5000);
     };
     const changed = () => refresh();
     const focus = () => refresh(false);
@@ -269,20 +273,44 @@ function accountControls(React) {
   document.head.append(styleSheet);
   const noop = () => {};
   const absent = { subscribe: () => noop, snapshot: () => null };
-  let latest = null, pending = null;
-  function meters() {
-    if (!pending) pending = api.meters().then(data => {
-      latest = data?.entries ? data : null;
-      return latest;
-    }).catch(() => { latest=null; return null; }).finally(() => { pending = null; });
-    return pending;
+  // Keep one set of readings and one clock per window. Chat assignments and
+  // switching state stay in the individual stores. The bridge coalesces windows.
+  let latest = null, pending = null, catalog = null, nextRead = 0, nextWarm = 0, clock;
+  const visible = new Set();
+  function schedule() {
+    clearTimeout(clock);
+    if (document.hidden || !visible.size || !catalog?.enabled) return;
+    const draft = records.get(null)?.snapshot();
+    const warm = catalog.automatic && api.prepare && !draft?.choice;
+    const now = Date.now();
+    if (warm && now >= nextWarm) {
+      nextWarm = now+12500;
+      void api.prepare().then(ready=>{
+        if (ready===true) {
+          nextWarm=Date.now()+12500;
+          schedule();
+        }
+      }).catch(()=>{});
+    }
+    if (!pending && now >= nextRead) {
+      pending = api.meters().then(data=>{
+        if (!data?.entries) { nextRead=Date.now()+8000; return; }
+        latest=data;
+        visible.forEach(store=>store.publish(data));
+        const at=Date.now();
+        nextRead=Math.min(at+54000,...data.entries.map(x=>
+          x.until>at+6000 ? x.until-5500 : x.until>at ? x.until+50 : at+8000));
+      }).catch(()=>{nextRead=Date.now()+8000;}).finally(()=>{pending=null; schedule();});
+    }
+    const due=Math.min(warm ? nextWarm : Infinity,pending ? Infinity : nextRead);
+    if (Number.isFinite(due)) clock=setTimeout(schedule, Math.max(50,due-Date.now()));
   }
   function record(id) {
     if (id === undefined || !api?.meters) return absent;
     if (records.has(id)) return records.get(id);
     const listeners = new Set();
     let timer, noticeTimer, unsubscribe, serial = 0, misses = 0;
-    let data = { id, info:null, meters:latest, choice:null, busy:false, pending:null, notice:"", choose };
+    let data = { id, info:catalog, meters:latest, choice:id===null?window.desktopChatDraft?.choice??null:null, busy:false, pending:null, notice:"", choose };
     function update(patch) {
       data = { ...data, ...patch };
       if (Object.hasOwn(patch,"notice")) {
@@ -292,14 +320,8 @@ function accountControls(React) {
       listeners.forEach(listener => listener());
     }
     const signal = changed => window.dispatchEvent(new Event(changed ? "desktop-accounts-changed" : "desktop-accounts-refresh"));
-    // Only a visible local Auto draft needs preparation. Listen for activity,
-    // never read draft text, and do not poll while the composer is idle.
-    let nextPrepare = 0;
     function prepare() {
-      if (id !== null || !listeners.size || document.hidden || !data.info?.enabled ||
-          !data.info.automatic || data.choice || !api.prepare || Date.now() < nextPrepare) return;
-      nextPrepare = Date.now() + 2000;
-      void api.prepare().catch(() => {});
+      if (id===null && !data.choice) schedule();
     }
     async function load() {
       if (!listeners.size || data.busy || document.hidden) return;
@@ -316,33 +338,32 @@ function accountControls(React) {
       const previous = window.desktopChatDraft;
       const choice = id === null && info.enabled && info.names.includes(previous?.choice) ? previous.choice : null;
       if (id === null) window.desktopChatDraft = { enabled:info.enabled, choice, automatic:info.automatic };
-      update({ info, choice, unavailable:false });
-      if (!before?.enabled) prepare();
+      const {enabled,names,automatic,fallback}=info;
+      if (catalog && (catalog.enabled!==enabled || catalog.names.join()!==names.join())) {
+        nextRead=0;
+        latest=null;
+      }
+      catalog={enabled,names,automatic,fallback};
+      update({ info, choice, meters:latest, unavailable:false });
+      schedule();
       if (id === null && (previous?.enabled !== info.enabled || previous?.choice !== choice)) window.dispatchEvent(new Event("desktop-draft-ready"));
-      if (id !== null && before && before.current !== info.current) signal(true);
+      if (id !== null && before && Object.hasOwn(before,"current") && before.current !== info.current) signal(true);
       if (!info.enabled) return;
       // A slow balance lookup must never add another polling interval to a chat resume.
       if (id !== null && !info.current) {
         const delay = [140,300,500,750,1000,1500][misses++] ?? 3000;
         timer = setTimeout(load,delay);
-        if (misses===1 || !data.meters) meters().then(result=>{
-          if (listeners.size && !data.busy && !data.info?.current && result) update({meters:result});
-        });
         return;
       }
       misses=0;
-      const result = await meters();
-      if (seq !== serial) return;
-      update({ meters:result });
-      const until = Math.min(Date.now()+30500, ...(result?.entries ?? []).map(x=>x.until).filter(Number.isFinite));
-      const retry = result ? Math.max(1000,until-Date.now()-4200) : 7500;
-      timer = setTimeout(load,retry);
+      timer = setTimeout(load,30000);
     }
-    function focus() { if (!document.hidden) { prepare(); load(); } }
+    function focus() { schedule(); if (!document.hidden) load(); }
     function subscribe(fn) {
       listeners.add(fn);
       if (listeners.size === 1) {
         records.set(id,store);
+        visible.add(store);
         window.addEventListener("focus",focus);
         window.addEventListener("desktop-profiles-enabled",load);
         document.addEventListener("visibilitychange",focus);
@@ -354,6 +375,8 @@ function accountControls(React) {
         listeners.delete(fn);
         if (listeners.size) return;
         serial++;
+        visible.delete(store);
+        schedule();
         clearTimeout(timer);
         clearTimeout(noticeTimer);
         window.removeEventListener("focus",focus);
@@ -397,7 +420,7 @@ function accountControls(React) {
         else if (records.get(id)===store) records.delete(id);
       }
     }
-    const store = { subscribe, snapshot:()=>data };
+    const store = { subscribe, snapshot:()=>data, publish:meters=>update({meters}) };
     records.set(id,store);
     return store;
   }
@@ -489,16 +512,18 @@ function accountControls(React) {
     const ref=React.useRef(null);
     const [narrow,setNarrow]=React.useState(false);
     React.useLayoutEffect(()=>{
-      const box=ref.current?.closest("form")??ref.current?.parentElement?.parentElement?.parentElement;
+      const box=ref.current?.closest("[data-profile-composer]")??ref.current?.closest("form")??ref.current?.parentElement?.parentElement?.parentElement;
       if (!box || typeof ResizeObserver==="undefined") return;
-      const ob=new ResizeObserver(()=>{const w=box.getBoundingClientRect().width;if(w>0)setNarrow(w<610);});
+      const measure=()=>{const w=box.getBoundingClientRect().width;if(w>0)setNarrow(w<640);};
+      measure();
+      const ob=new ResizeObserver(measure);
       ob.observe(box);
       return ()=>ob.disconnect();
     },[]);
     const choices=[...(state.info.automatic?[null]:[]),...state.info.names];
     const selected=state.busy ? state.pending : state.info.follow ? "@auto" : current(state);
     const label=tr("Chat account","对话账号");
-    const compact=narrow||choices.length>4||new Set(choices.map(alias)).size!==choices.length;
+    const compact=narrow||choices.length>5||new Set(choices.map(alias)).size!==choices.length;
     return h("span",{ref,"data-profile-switcher":true,role:"group","aria-label":label,onKeyDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation(),
       style:{display:"inline-flex",alignItems:"center",flexShrink:0,verticalAlign:"middle",gap:1,padding:2,borderRadius:10,background:tint,marginInline:3}},
       compact?h("select",{"aria-label":label,value:selected??(state.id===null?"@auto":"@loading"),disabled:state.busy||state.id!==null&&!state.info.current,onChange:e=>state.choose(e.target.value==="@auto"?null:e.target.value),style:{...button,appearance:"auto",maxWidth:95,padding:"3px 5px",background:"transparent"}},
@@ -506,19 +531,26 @@ function accountControls(React) {
         choices.map(name=>control(state,name,alias(name),{height:26,minWidth:32,padding:"2px 7px",fontSize:12,fontVariantNumeric:"tabular-nums"})),
       state.busy&&h("span",{style:{fontSize:11,paddingInline:3},"aria-label":tr("Switching","切换中")},"…"));
   }
-  function Recovery({state,limited}) {
-    if (!limited&&!state.notice) return null;
+  function Loading() {
+    return h("div",{"data-quota-check":true,role:"status",style:{...muted,padding:"5px 10px"}},
+      tr("Checking account usage…","正在获取账号用量…"));
+  }
+  function Recovery({state,limited,checking}) {
+    if (!limited&&!state.notice) return checking && (!state.info.current && state.id!==null || !state.meters) ? h(Loading) : null;
     const name=current(state);
     const limit=entry(state,name);
     const reset=windows(limit).filter(w=>!w.remaining).reduce((max,w)=>Math.max(max,w.reset),0);
     const selected=name??alias(null);
     const text=selected+tr(" · Usage limit reached"," · 额度已用完")+(reset?" · "+tr("Resets ","重置 ")+when(reset):"");
-    const others=state.info.names.filter(n=>n!==name&&entry(state,n)?.available&&windows(entry(state,n)).length);
+    const others=state.info.names.filter(n=>n!==name);
+    const ready=n=>entry(state,n)?.available && windows(entry(state,n)).length>0;
+    const loading=!state.meters || others.some(n=>!windows(entry(state,n)).length);
     return h("div",{"data-quota-recovery":true,role:"status",style:{display:"flex",alignItems:"center",flexWrap:"wrap",gap:9,margin:"0 0 8px",padding:"11px 14px",background:"var(--color-background-surface-secondary, Canvas)",border:edge,borderRadius:16,color:"inherit"}},
       h("div",{style:{flex:"1 1 250px",minWidth:0}},limited&&h("div",{style:{fontSize:13,fontWeight:600,lineHeight:1.5}},text),h("div",{style:muted},state.notice||(state.info.follow?tr("Auto will switch when another account has quota. Otherwise the paused turn waits for reset.","有可用额度时将自动切换账号，否则等待额度重置后继续。"):tr("Paused turns resume when quota returns. Unsent drafts stay here.","额度恢复后，暂停的任务会自动继续。未发送的草稿会保留。")))),
-      limited&&state.info.automatic&&name&&others.includes(state.meters?.best)&&control(state,null,tr("Use Auto","自动选择"),{background:"var(--color-background-button-primary, #2563bf)",color:"var(--color-text-button-primary, #fff)",fontWeight:600}),
-      limited&&others.map(n=>control(state,n,n,{background:tint})));
+      limited&&state.info.automatic&&name&&control(state,null,tr("Use Auto","自动选择"),{background:"var(--color-background-button-primary, #2563bf)",color:"var(--color-text-button-primary, #fff)",fontWeight:600}),
+      limited&&others.map(n=>control(state,n,n,{background:tint}, ready(n)?{}:{disabled:true,style:{...button,background:tint,opacity:.54,cursor:"default"}})),
+      limited&&loading&&h("span",{style:muted},state.meters?tr("Some balances unavailable","部分用量暂不可用"):tr("Checking usage…","正在获取用量…")));
   }
-  return globalThis.desktopAccountControls = { useAccounts, current, entry, Rail, Strip, Recovery };
+  return globalThis.desktopAccountControls = { useAccounts, current, entry, Rail, Strip, Recovery, Loading };
 }
 module.exports.accountControls = accountControls;

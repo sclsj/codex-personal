@@ -168,26 +168,49 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
         try {
           const native = JSON.parse(await privateText(path.join(home, "chat-workspaces", "Native settings.json")));
           if (!(native.usage_cache_seconds > 0 && native.verification_cache_seconds > 0)) return false;
-          nextPrepare = Date.now() + 5000;
+          const started = Date.now();
+          nextPrepare = started + 5000;
           const ready = await cli(["workspaces", "--prepare"]) === "true";
-          if (ready) nextPrepare = Date.now() + Math.min(15, native.usage_cache_seconds, native.verification_cache_seconds) * 1000;
+          if (ready) {
+            const ttl = Math.min(60, native.usage_cache_seconds, native.verification_cache_seconds);
+            // Legacy daemons reuse readings right up to expiry. New longer-lived
+            // caches refresh proactively. Multiple windows share this deadline.
+            nextPrepare = ttl <= 15 ? Date.now()+ttl*1000 : started+Math.max(5,ttl-10)*1000;
+          }
           return ready;
         } catch { return false; }
         finally { preparing = false; }
       }
-      const getReading = async (p, renew = false) => {
-        const key = JSON.stringify([p,config.owner_profile]);
-        let cached = readings.get(key);
-        if (!cached || cached.until <= Date.now() + (renew ? 5000 : 0)) {
-          cached = { until: Date.now() + 30000, value: fetchUsage(home, config, p).catch(() => null) };
-          readings.set(key, cached);
+      // One request per account across windows, meters, dialogs and scoped quota.
+      // Refresh a little early. A failed lookup cannot extend a proof past expiry.
+      const getReading = async p => {
+        const key = JSON.stringify([p,config.owner_profile,config.owner]);
+        // A changed credential must not reuse the previous login's quota.
+        const revision = async () => {
+          if (fetchUsage !== readUsage) return null;
+          const file = path.join(config.owner_profile===p.name ? home : path.join(home,"chat-workspaces",p.name),"auth.json");
+          const stat = await fs.lstat(file,{bigint:true});
+          if (!stat.isFile() || stat.uid!==BigInt(process.getuid()) || (stat.mode&0o077n)) throw Error();
+          return [stat.dev,stat.ino,stat.mtimeNs,stat.ctimeNs].join("/");
+        };
+        const auth = await revision().catch(()=>false);
+        if (auth===false) return null;
+        let slot = readings.get(key);
+        if (!slot || slot.auth!==auth) readings.set(key,slot={auth,retry:0});
+        const now = Date.now();
+        if (slot.value?.until > now+6000) return slot.value;
+        if (!slot.pending && slot.retry <= now) {
+          slot.pending = Promise.resolve().then(()=>fetchUsage(home,config,p)).catch(()=>null).then(value=>{
+            const at = Date.now();
+            const until = Math.min(at+60000,...(value?.windows??[]).map(w=>w.reset*1000));
+            if (value?.windows?.length && until > at) {
+              slot.value = {...value,until};
+              slot.retry = Math.min(until,at+6000);
+            } else slot.retry = at+8000;
+          }).finally(()=>{slot.pending=null;});
         }
-        const value = await cached.value;
-        if (!value?.windows?.length || !value.windows.every(w => w.reset * 1000 > Date.now())) {
-          if (readings.get(key) === cached) readings.delete(key);
-          return null;
-        }
-        return { ...value, until: Math.min(cached.until, ...value.windows.map(w => w.reset * 1000)) };
+        await slot.pending;
+        return slot.value?.until > Date.now() && await revision().catch(()=>false)===auth ? slot.value : null;
       };
       if (action === "usage") {
         const values = await Promise.all(items.map(async p => [p.name, (await getReading(p))?.windows ?? null]));
@@ -195,7 +218,7 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
         return Object.fromEntries(values);
       }
       const overview = async () => {
-        const entries = await Promise.all(items.map(async p => ({ name: p.name, ...await getReading(p, true) })));
+        const entries = await Promise.all(items.map(async p => ({ name: p.name, ...await getReading(p) })));
         if (await privateText(file) !== raw) throw Error();
         return { entries, best: preferredProfile(config.auto_select ?? [], entries), owner: config.owner_profile ?? null };
       };
@@ -209,7 +232,7 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
         const candidates = current != null ? [current] : status.automatic ? config.auto_select : [config.default];
         const eligible = items.filter(p => p.name !== config.owner_profile && candidates.includes(p.name));
         if (!eligible.length) return null;
-        const results = await Promise.all(eligible.map(p => getReading(p, true)));
+        const results = await Promise.all(eligible.map(p => getReading(p)));
         const until = Math.max(0, ...results.map(v => v?.available ? v.until : 0));
         if (until <= Date.now() || await privateText(file) !== raw || (!fresh && (busy.has(id) || await inspect(id) !== current))) return null;
         return { until };
@@ -268,7 +291,10 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
         if (!release) return {stale:true};
         try {
           const current=await savedProfile();
-          if (!config.auto_select.includes(current) || await read()!==current) return {stale:true};
+          if (!config.auto_select.includes(current)) return {stale:true};
+          // Native Auto already persisted the exact policy and verified pin at start.
+          if (await follows(current)) return {current,follow:true};
+          if (await read()!==current) return {stale:true};
           await setMode(current,true);
           return {current,follow:true};
         } finally { await release(); }

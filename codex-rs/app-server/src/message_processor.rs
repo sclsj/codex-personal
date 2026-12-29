@@ -149,6 +149,29 @@ fn reject_removed_permission_profile(request: &JSONRPCRequest) -> Result<(), JSO
     Ok(())
 }
 
+// The opt-in, same-user Personal relay controls the Mac's local history. Keep
+// archive, project, search, pagination and explicit provider filters intact.
+// Turns and resumes use the ordinary daemon path and its saved per-thread pin.
+fn prepare_personal_remote_request(request: &mut ClientRequest) -> Result<(), JSONRPCErrorError> {
+    match request {
+        ClientRequest::ThreadList { params, .. } => {
+            params.current_account_only = false;
+            params.model_providers.get_or_insert_with(Vec::new);
+        }
+        ClientRequest::ThreadSearch { params, .. } => params.current_account_only = false,
+        ClientRequest::ThreadWorkspace { params, .. } if params.workspace.is_some() => {
+            return Err(invalid_request("Select the chat profile on the Mac"));
+        }
+        ClientRequest::ThreadStart { params, .. } => {
+            if let Some(config) = &mut params.config {
+                config.remove("chat_workspace");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) struct MessageProcessor {
     pub(crate) turn_admission: TurnAdmission,
     user_verification: Arc<crate::user_verification::Service>,
@@ -158,6 +181,7 @@ pub(crate) struct MessageProcessor {
     turn_cost_worker: Option<TurnCostWorker>,
     skills_watcher: Arc<SkillsWatcher>,
     account_processor: Arc<AccountRequestProcessor>,
+    pub(super) personal_relay: Option<Arc<AuthManager>>,
     apps_processor: AppsRequestProcessor,
     catalog_processor: CatalogRequestProcessor,
     command_exec_processor: CommandExecRequestProcessor,
@@ -653,6 +677,7 @@ impl MessageProcessor {
             turn_cost_worker,
             skills_watcher,
             account_processor,
+            personal_relay: None,
             apps_processor,
             catalog_processor,
             command_exec_processor,
@@ -1156,6 +1181,14 @@ impl MessageProcessor {
             connection_id,
             request_id: codex_request.id().clone(),
         };
+        // Transport provenance is assigned by the server, never by clientInfo.
+        let relay = self.personal_relay.as_ref().filter(|_| {
+            matches!(session.origin, crate::transport::ConnectionOrigin::RemoteControl)
+        });
+        let mut codex_request = codex_request;
+        if relay.is_some() {
+            prepare_personal_remote_request(&mut codex_request)?;
+        }
         let result: Result<Option<ClientResponsePayload>, JSONRPCErrorError> = match codex_request {
             ClientRequest::Initialize { .. } => {
                 panic!("Initialize should be handled before initialized request dispatch");
@@ -1953,7 +1986,12 @@ impl MessageProcessor {
                 self.account_processor.cancel_login_account(params).await
             }
             ClientRequest::GetAccount { params, .. } => {
-                self.account_processor.get_account(params).await
+                if let Some(manager) = relay {
+                    let reader = self.account_processor.for_profile_read(Arc::clone(manager));
+                    Box::pin(reader.get_account(params)).await
+                } else {
+                    self.account_processor.get_account(params).await
+                }
             }
             ClientRequest::GetAuthStatus { params, .. } => {
                 self.account_processor.get_auth_status(params).await
@@ -1965,7 +2003,21 @@ impl MessageProcessor {
                     .into(),
             )),
             ClientRequest::GetAccountRateLimits { params, .. } => {
-                self.account_processor.get_account_rate_limits(params).await
+                if let Some(manager) = relay {
+                    Box::pin(async {
+                        let selected = match self.thread_processor.thread_state_manager
+                            .single_subscription(connection_id).await {
+                            Some(id) => self.thread_processor.thread_manager.chat_workspace_for_usage(id).await,
+                            None => None,
+                        };
+                        let reader = self.account_processor.for_profile_read(
+                            selected.unwrap_or_else(|| Arc::clone(manager)),
+                        );
+                        reader.get_account_rate_limits(params).await
+                    }).await
+                } else {
+                    self.account_processor.get_account_rate_limits(params).await
+                }
             }
             ClientRequest::ConsumeAccountRateLimitResetCredit { params, .. } => {
                 self.account_processor

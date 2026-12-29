@@ -596,7 +596,10 @@ impl AuthManager {
         };
         let owner = self.auth_cached().and_then(|auth| auth.get_chatgpt_user_id())
             .filter(|id| valid_id(id)).ok_or_else(|| denied("Missing managed chat owner"))?;
-        self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, true).await?;
+        // A periodic refresh must not return the about-to-expire entry. Keep the
+        // short, on-demand preparation policy for existing installations.
+        let reuse = native.usage_cache_seconds <= 15;
+        self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse).await?;
         Ok(true)
     }
 
@@ -729,7 +732,7 @@ impl AuthManager {
             assignment,
             root_thread: thread,
             verification_ttl,
-            usage_ttl: verification_ttl.min(Duration::from_secs(native.usage_cache_seconds.min(15))),
+            usage_ttl: verification_ttl.min(Duration::from_secs(native.usage_cache_seconds.min(60))),
             auto_failover: native.auto_failover,
         });
         if let Some(resolver) = self.workspace_routing_resolver.get() {
