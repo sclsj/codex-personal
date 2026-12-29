@@ -12,6 +12,7 @@ use std::io::Write;
 #[serde(default, deny_unknown_fields)]
 struct NativeSettings {
     verification_cache_seconds: u64,
+    usage_cache_seconds: u64,
     auto_failover: bool,
     remote_control_plus: Option<String>,
 }
@@ -184,6 +185,7 @@ pub(super) struct ChatScope {
     assignment: Option<PathBuf>,
     root_thread: ThreadId,
     verification_ttl: Duration,
+    usage_ttl: Duration,
     auto_failover: bool,
 }
 
@@ -578,6 +580,26 @@ impl AuthManager {
         self.load_chat_workspace(thread, inherit, requested, ephemeral, false).await
     }
 
+    /// Speculative checks have no conversation, workspace assignment, model, or prompt.
+    /// Reopen credentials and apply the current allowlist again at actual send time.
+    pub async fn prepare_chat_profiles(self: &Arc<Self>) -> io::Result<bool> {
+        let native = self.native_profile_settings().await?;
+        if native.verification_cache_seconds == 0 || native.usage_cache_seconds == 0
+            || self.has_external_auth() || self.has_chat_workspace()
+        {
+            return Ok(false);
+        }
+        let Some(settings) = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?
+            .filter(|s| s.enabled && !s.auto_select.is_empty())
+        else {
+            return Ok(false);
+        };
+        let owner = self.auth_cached().and_then(|auth| auth.get_chatgpt_user_id())
+            .filter(|id| valid_id(id)).ok_or_else(|| denied("Missing managed chat owner"))?;
+        self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, true).await?;
+        Ok(true)
+    }
+
     /// Only fresh root chats may choose by usage. Resumes, inherited histories
     /// and explicit moves must never be reassigned by a quota comparison.
     pub async fn for_new_chat_workspace(
@@ -614,7 +636,7 @@ impl AuthManager {
             .filter(|u| valid_id(u)).ok_or_else(|| denied("Missing managed chat owner"))?;
         let assignment = (!ephemeral).then_some(path);
         let (manager, pin) = if fresh && saved.is_none() && !settings.auto_select.is_empty() {
-            self.least_used_chat_workspace(thread, assignment.clone(), &settings, &owner).await?
+            self.least_used_chat_workspace(thread, assignment.clone(), &settings, &owner, true).await?
         } else {
             let pin = settings.resolve(workspace, owner)?;
             if requested.is_none() && saved.as_ref().is_some_and(|old| old != &pin) {
@@ -640,6 +662,7 @@ impl AuthManager {
         assignment: Option<PathBuf>,
         settings: &Settings,
         owner: &str,
+        allow_cached_usage: bool,
     ) -> io::Result<(Arc<Self>, Pin)> {
         let resolver = self.workspace_routing_resolver.get().and_then(Weak::upgrade)
             .ok_or_else(|| denied("Automatic selection requires app-server workspace discovery"))?;
@@ -651,7 +674,7 @@ impl AuthManager {
             let path = assignment.clone();
             checks.spawn(async move {
                 let manager = root.open_chat_profile(thread, path, &pin).await.ok()?;
-                let (peak, other) = resolver.chat_usage(Arc::clone(&manager)).await.ok()?;
+                let (peak, other) = resolver.chat_usage(Arc::clone(&manager), allow_cached_usage).await.ok()?;
                 Some(((peak, other, index), manager, pin))
             });
         }
@@ -706,6 +729,7 @@ impl AuthManager {
             assignment,
             root_thread: thread,
             verification_ttl,
+            usage_ttl: verification_ttl.min(Duration::from_secs(native.usage_cache_seconds.min(15))),
             auto_failover: native.auto_failover,
         });
         if let Some(resolver) = self.workspace_routing_resolver.get() {
@@ -758,6 +782,10 @@ impl AuthManager {
         self.chat_scope.as_ref().map_or(Duration::ZERO, |scope| scope.verification_ttl)
     }
 
+    pub fn chat_usage_ttl(&self) -> Duration {
+        self.chat_scope.as_ref().map_or(Duration::ZERO, |scope| scope.usage_ttl)
+    }
+
     pub fn supports_chat_failover(&self, thread: ThreadId) -> bool {
         self.chat_scope.as_ref().is_some_and(|s| s.auto_failover && s.root_thread == thread && s.assignment.is_some())
     }
@@ -801,7 +829,7 @@ impl AuthManager {
             .ok_or_else(|| denied("Auto needs a routing resolver"))?;
         if !resolver.chat_exhausted(Arc::clone(self)).await? { return Ok(false); }
         settings.auto_select.retain(|n| *n != previous.workspace);
-        let (target, next) = root.least_used_chat_workspace(thread, None, &settings, previous.owner()).await?;
+        let (target, next) = root.least_used_chat_workspace(thread, None, &settings, previous.owner(), false).await?;
         // Do not hold the writer permit over slow discovery. Recheck both the pin and policy before committing.
         let lock = mode_path.with_extension("busy");
         std::fs::create_dir(&lock)?;

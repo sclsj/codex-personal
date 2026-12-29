@@ -238,6 +238,14 @@ impl AccountRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn prepare_chat_profiles(
+        &self,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        // Preparation is advisory. Only thread/start can select and persist a profile.
+        let prepared = self.auth_manager.prepare_chat_profiles().await.unwrap_or(false);
+        Ok(Some(codex_app_server_protocol::PrepareChatProfilesResponse { prepared }.into()))
+    }
+
     pub(crate) async fn get_workspace_messages(
         &self,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {

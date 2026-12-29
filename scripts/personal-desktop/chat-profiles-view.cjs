@@ -292,6 +292,15 @@ function accountControls(React) {
       listeners.forEach(listener => listener());
     }
     const signal = changed => window.dispatchEvent(new Event(changed ? "desktop-accounts-changed" : "desktop-accounts-refresh"));
+    // Only a visible local Auto draft needs preparation. Listen for activity,
+    // never read draft text, and do not poll while the composer is idle.
+    let nextPrepare = 0;
+    function prepare() {
+      if (id !== null || !listeners.size || document.hidden || !data.info?.enabled ||
+          !data.info.automatic || data.choice || !api.prepare || Date.now() < nextPrepare) return;
+      nextPrepare = Date.now() + 2000;
+      void api.prepare().catch(() => {});
+    }
     async function load() {
       if (!listeners.size || data.busy || document.hidden) return;
       const seq = ++serial;
@@ -308,6 +317,7 @@ function accountControls(React) {
       const choice = id === null && info.enabled && info.names.includes(previous?.choice) ? previous.choice : null;
       if (id === null) window.desktopChatDraft = { enabled:info.enabled, choice, automatic:info.automatic };
       update({ info, choice, unavailable:false });
+      if (!before?.enabled) prepare();
       if (id === null && (previous?.enabled !== info.enabled || previous?.choice !== choice)) window.dispatchEvent(new Event("desktop-draft-ready"));
       if (id !== null && before && before.current !== info.current) signal(true);
       if (!info.enabled) return;
@@ -328,7 +338,7 @@ function accountControls(React) {
       const retry = result ? Math.max(1000,until-Date.now()-4200) : 7500;
       timer = setTimeout(load,retry);
     }
-    function focus() { if (!document.hidden) load(); }
+    function focus() { if (!document.hidden) { prepare(); load(); } }
     function subscribe(fn) {
       listeners.add(fn);
       if (listeners.size === 1) {
@@ -337,6 +347,7 @@ function accountControls(React) {
         window.addEventListener("desktop-profiles-enabled",load);
         document.addEventListener("visibilitychange",focus);
         if (id!==null) unsubscribe=api.onChange?.(focus);
+        else document.addEventListener("input", prepare);
         load();
       }
       return () => {
@@ -348,6 +359,7 @@ function accountControls(React) {
         window.removeEventListener("focus",focus);
         window.removeEventListener("desktop-profiles-enabled",load);
         document.removeEventListener("visibilitychange",focus);
+        if (id===null) document.removeEventListener("input", prepare);
         unsubscribe?.();
         if (!data.busy && records.get(id) === store) records.delete(id);
       };
@@ -359,6 +371,7 @@ function accountControls(React) {
         const changed = data.choice !== target;
         window.desktopChatDraft = { enabled:true, choice:target, automatic:info.automatic };
         update({ choice:target, notice:"" });
+        prepare();
         signal(changed);
         return;
       }

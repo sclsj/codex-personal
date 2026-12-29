@@ -130,6 +130,7 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
   const busy = new Set();
   const readings = new Map();
   const inspecting = new Map();
+  let preparing = false, nextPrepare = 0;
   const cli = run ?? (async args => (await exec(path.join(home, "packages/app-server-daemon/current/bin/codex"),
     ["app-server", ...args], { cwd: home, env: { ...process.env, CODEX_HOME: home }, timeout: 45000, maxBuffer: 65536 })).stdout.trim());
   // Status and quota effects often run together. Only share an in-flight read, never an old assignment.
@@ -160,6 +161,20 @@ function bridge(home, confirm, run, fetchUsage = readUsage) {
       }
       const status = { enabled: config.enabled, names, automatic: !!config.auto_select?.length, fallback: config.default };
       if (action === "status" && (!config.enabled || id === null)) return status;
+      if (action === "prepare") {
+        if (!config.enabled || !status.automatic || id !== null || preparing || Date.now() < nextPrepare) return false;
+        // Never start the daemon or pass a prompt, account, directory, or thread ID.
+        preparing = true;
+        try {
+          const native = JSON.parse(await privateText(path.join(home, "chat-workspaces", "Native settings.json")));
+          if (!(native.usage_cache_seconds > 0 && native.verification_cache_seconds > 0)) return false;
+          nextPrepare = Date.now() + 5000;
+          const ready = await cli(["workspaces", "--prepare"]) === "true";
+          if (ready) nextPrepare = Date.now() + Math.min(15, native.usage_cache_seconds, native.verification_cache_seconds) * 1000;
+          return ready;
+        } catch { return false; }
+        finally { preparing = false; }
+      }
       const getReading = async (p, renew = false) => {
         const key = JSON.stringify([p,config.owner_profile]);
         let cached = readings.get(key);

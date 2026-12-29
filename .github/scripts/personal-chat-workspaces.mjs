@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
 import { isAbsolute, join } from 'node:path';
@@ -60,6 +60,7 @@ saveSetup(true);
 
 const history = new Map();
 const usageReads = [];
+let delayUsage = 0;
 const usage = {
   personal: [1, 94], business: [49, 9], studio: [0, 2, 'wrong-user'],
   office: [3, 100], east: [18, 21], west: [0, 1, 'blocked'],
@@ -121,6 +122,7 @@ const backend = createServer(async (req, res) => {
       assert.equal(req.headers['chatgpt-account-id'], accountId(a));
       assert.equal(req.headers['x-openai-codex-luna-reserve'], undefined);
       usageReads.push(a);
+      if (delayUsage) await sleep(delayUsage);
       const [primary, secondary, fault] = usage[a];
       if (fault === 'unavailable') return send(res, 503, {});
       const window = (used_percent, limit_window_seconds) => ({
@@ -462,6 +464,8 @@ try {
 
   badRefresh = false;
   assert.equal(usageReads.length, 0, 'selection is off by default');
+  assert.equal(await appServer('workspaces','--prepare'), 'false');
+  assert.equal(usageReads.length, 0, 'disabled preparation must not query other profiles');
   const automatic = JSON.parse(await appServer('workspaces', '--auto-select', '--setup', ...names));
   assert.deepEqual(automatic.auto_select, accounts);
   setup.auto_select = accounts;
@@ -633,9 +637,21 @@ try {
 
   // Exercise the opt-in native settings separately so the uncached validation tests above remain strict.
   const nativeSettings = join(dir, 'Native settings.json');
-  writeFileSync(nativeSettings, JSON.stringify({ auto_failover: true, verification_cache_seconds: 120 }));
+  const warmSettings = { auto_failover: true, verification_cache_seconds: 120, usage_cache_seconds: 12 };
+  writeFileSync(nativeSettings, JSON.stringify(warmSettings));
   await boot();
+  const pins = () => readdirSync(join(dir,'threads')).sort();
+  const beforeWarm = pins();
+  usageReads.length = 0;
+  assert.equal(await appServer('workspaces','--prepare'), 'true');
+  assert.deepEqual(pins(), beforeWarm);
+  assert.deepEqual(usageReads.slice().sort(), ['business','studio']);
+  const warmIdentity = identityReads, warmMembership = membershipReads;
   const nativeAuto = await create();
+  assert.equal(usageReads.length, 2, 'prepared Auto should not reread quota');
+  assert.equal(identityReads, warmIdentity);
+  assert.equal(membershipReads, warmMembership);
+  console.log('PASS prepare has no pin and skips duplicate membership, token and quota checks');
   assert.equal((await select(nativeAuto)).workspace, 'studio');
   const nativeMode = join(dir, 'Auto assignments', nativeAuto + '.json');
   const identities = [{name:'business', account:sameOrg.business, user:sameOrg.owner}, ...sameOrg.additional_business.map(({name,account,user})=>({name,account,user}))];
@@ -651,6 +667,7 @@ try {
   await paused(pausedAuto);
   usage.studio = [100,2,'blocked'];
   await done(pausedAuto);
+  assert(usageReads.filter(a => a === 'business').length >= 2, 'failover must check the destination live');
   assert.deepEqual(route('NATIVEAUTO'),['studio','business']);
   assert.equal((await select(manual)).workspace,'studio','a manually pinned sibling must stay put');
   assert.equal(JSON.parse(readFileSync(nativeMode)).current,'business');
@@ -664,6 +681,49 @@ try {
   savePat(studioHome,'studio');
   usage.studio=[1,2];
   await stop();
+
+  // Race the draft request with a real send. The winner is never cached.
+  writeFileSync(nativeSettings, JSON.stringify({...warmSettings, auto_failover:false, usage_cache_seconds:2}));
+  await boot();
+  usageReads.length=0;
+  delayUsage=300;
+  const warming = call('account/chatProfiles/prepare', {});
+  await until(() => usageReads.length === 2, 'draft usage checks');
+  const overlapping = await create();
+  assert((await warming).prepared);
+  assert.equal((await select(overlapping)).workspace,'studio');
+  assert.deepEqual(usageReads.slice().sort(), ['business','studio']);
+  delayUsage=0;
+  writeFileSync(settings, JSON.stringify({...sameOrg, enabled:true, auto_select:['business']}));
+  assert.equal((await select(await create())).workspace,'business','allowlist changes apply while cached');
+  writeFileSync(settings, JSON.stringify({...sameOrg, enabled:true}));
+  await sleep(2100);
+  usage.studio=[0,0,'wrong-user'];
+  usageReads.length=0;
+  assert.equal((await select(await create())).workspace,'business');
+  assert.deepEqual(usageReads.slice().sort(), ['business','studio']);
+  usage.studio=[1,2];
+  assert.equal((await select(await create())).workspace,'studio');
+  assert.equal(usageReads.length,3,'failed identity must be retried');
+  savePat(studioHome,'studio',4);
+  usage.studio=[99,99];
+  assert.equal((await select(await create())).workspace,'business','changed bearer must miss cached quota');
+  assert.equal(usageReads.length,4);
+  savePat(studioHome,'studio',5);
+  usage.studio=[100,2,'blocked'];
+  assert.equal((await select(await create())).workspace,'business');
+  assert.equal((await select(await create())).workspace,'business');
+  assert.equal(usageReads.filter(a => a==='studio').length,4,'verified denial should be reused');
+  savePat(studioHome,'studio',6);
+  usage.studio=[1,2,'unavailable'];
+  assert.equal((await select(await create())).workspace,'business');
+  usage.studio=[1,2];
+  assert.equal((await select(await create())).workspace,'studio','failed quota lookup must not be cached');
+  console.log('PASS verified exhaustion is cached, transient backend failure is retried');
+  savePat(studioHome,'studio');
+  usage.studio=[1,2];
+  await stop();
+  console.log('PASS simultaneous send, live allowlist, expiry, invalid usage and credential replacement');
   // A separate Plus session can authenticate remote control without changing the model owner.
   writeFileSync(nativeSettings, JSON.stringify({remote_control_plus:'personal'}));
   login(join(dir,'personal'),'personal',generation.personal);

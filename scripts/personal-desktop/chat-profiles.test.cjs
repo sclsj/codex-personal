@@ -18,6 +18,78 @@ async function fixture(t, data = config) {
   await fs.writeFile(file, JSON.stringify(data), { mode: 0o600 });
   return { dir, file };
 }
+test("only configured Auto drafts prepare, and concurrent windows share the work", async t => {
+  const { dir, file } = await fixture(t);
+  const calls = [];
+  let release;
+  const handle = bridge(dir, null, args => {
+    calls.push(args);
+    return new Promise(resolve => { release = resolve; });
+  });
+  assert.equal(await handle(null, "prepare", null), false);
+  const folder = join(dir, "chat-workspaces");
+  await fs.mkdir(folder);
+  await fs.writeFile(join(folder, "Native settings.json"),
+    JSON.stringify({verification_cache_seconds:120, usage_cache_seconds:12}), {mode:0o600});
+  assert.equal(await handle(null, "prepare", id), false);
+  for (const disabled of [{ ...config, enabled:false }, { ...config, auto_select:[] }]) {
+    await fs.writeFile(file, JSON.stringify(disabled));
+    assert.equal(await handle(null, "prepare", null), false);
+  }
+  await fs.writeFile(file, JSON.stringify(config));
+  const pending = handle(null, "prepare", null);
+  for (let n=0; !release && n<100; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(calls, [["workspaces","--prepare"]]);
+  assert.equal(await handle(null, "prepare", null), false);
+  assert.equal((await handle(null, "status", null)).automatic, true);
+  release("true");
+  assert.equal(await pending, true);
+  assert.equal(await handle(null, "prepare", null), false);
+  assert.equal(calls.length, 1);
+});
+test("a visible Auto composer warms without waiting, polling or sending draft text", async () => {
+  const { accountControls } = require("./chat-profiles-view.cjs");
+  const win = new EventTarget(), doc = Object.assign(new EventTarget(), {
+    hidden:false, documentElement:{lang:"en"}, createElement:()=>({}), head:{append(){}}
+  });
+  const requests = [];
+  let now=1000, dispose, snapshot;
+  const api = {
+    status:async () => ({enabled:true,automatic:true,names:["business"],current:"business"}),
+    meters:async () => ({entries:[]}),
+    prepare:(...args) => { requests.push(args); return new Promise(()=>{}); }
+  };
+  const React = { useMemo:fn=>fn(), useSyncExternalStore:(subscribe, read) => {
+    dispose=subscribe(()=>{}); snapshot=read;
+  }};
+  const controls = vm.runInNewContext("("+accountControls.toString()+")(React)", {
+    React, window:win, document:doc, Event, personalChatAccounts:api, Date:{now:()=>now},
+    setTimeout, clearTimeout
+  });
+  controls.useAccounts(null);
+  await new Promise(resolve=>setImmediate(resolve));
+  try {
+    assert.equal(snapshot().info.enabled,true);
+    assert.ok(snapshot().meters);
+    assert.deepEqual(requests,[[]]);
+    doc.dispatchEvent(new Event("input"));
+    now+=12000;
+    doc.hidden=true;
+    doc.dispatchEvent(new Event("input"));
+    doc.hidden=false;
+    await snapshot().choose("business");
+    doc.dispatchEvent(new Event("input"));
+    assert.equal(requests.length,1);
+    await snapshot().choose(null);
+    assert.equal(requests.length,2);
+  } finally { dispose(); }
+  now+=12000;
+  controls.useAccounts(id);
+  await new Promise(resolve=>setImmediate(resolve));
+  doc.dispatchEvent(new Event("input"));
+  dispose();
+  assert.equal(requests.length,2);
+});
 test("same organization requires a distinct verified account identity", () => {
   const profile = profiles(config)[1];
   const response = { user_id: "second", account_id: "org", plan_type: "team",

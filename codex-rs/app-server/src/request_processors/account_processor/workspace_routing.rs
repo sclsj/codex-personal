@@ -47,6 +47,15 @@ struct ChatRouteSlot {
     created: std::time::Instant,
     route: Arc<Mutex<Option<CachedWorkspaceRouting>>>,
     fetches: Arc<Mutex<WorkspaceRoutingFetches>>,
+    usage: Arc<Mutex<Option<ChatUsage>>>,
+}
+
+struct ChatUsage {
+    checked: std::time::Instant,
+    resets_at: i64,
+    base_url: String,
+    // None means verified exhaustion. Errors never populate the cache.
+    score: Option<(u8, u8)>,
 }
 
 pub(super) struct WorkspaceRoutingFetch {
@@ -199,6 +208,27 @@ fn workspace_config_load_reason(error: &io::Error) -> String {
     }
 }
 
+impl AccountRequestProcessor {
+    fn chat_login_key(&self, auth: &CodexAuth) -> io::Result<[u8; 32]> {
+        let unavailable = || io::Error::other("Chat workspace login is unavailable");
+        let selected = auth.get_account_id().ok_or_else(unavailable)?;
+        let mut digest = Sha256::new();
+        digest.update(self.auth_manager.auth_change_state_receiver().borrow().owner_generation.to_le_bytes());
+        digest.update(selected.as_bytes());
+        digest.update([0]);
+        digest.update(auth.get_chatgpt_user_id().ok_or_else(unavailable)?.as_bytes());
+        digest.update([0, u8::from(auth.is_personal_access_token_auth())]);
+        digest.update(auth.get_token()?.as_bytes());
+        Ok(digest.finalize().into())
+    }
+
+    async fn usage_slot(&self, auth: &CodexAuth) -> Option<Arc<Mutex<Option<ChatUsage>>>> {
+        let key = self.chat_login_key(auth).ok()?;
+        let routes = self.chat_routes.lock().await;
+        routes.entries.get(&key).map(|entry| Arc::clone(&entry.usage))
+    }
+}
+
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
     fn chat_exhausted(
         &self,
@@ -220,19 +250,24 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
                 return Ok(false);
             }
             let Some(limit) = response.rate_limits.iter().find(|s| s.limit_id.as_deref() == Some("codex")) else { return Ok(false) };
-            Ok(manager.chat_workspace_accepts_plan(limit.plan_type) && (
+            let exhausted = manager.chat_workspace_accepts_plan(limit.plan_type) && (
                 response.ordinary_usage_allowed == Some(false) || limit.rate_limit_reached_type.is_some()
                 || limit.spend_control_reached == Some(true)
                 || limit.individual_limit.as_ref().is_some_and(|v| v.remaining_percent <= 0)
                 || [limit.primary.as_ref(), limit.secondary.as_ref()].into_iter().flatten()
                     .any(|w| w.used_percent.is_finite() && w.used_percent >= 100.0)
-            ))
+            );
+            if exhausted && let Some(slot) = self.usage_slot(&auth).await {
+                *slot.lock().await = None;
+            }
+            Ok(exhausted)
         })
     }
 
     fn chat_usage(
         &self,
         manager: Arc<codex_login::AuthManager>,
+        allow_cached: bool,
     ) -> Pin<Box<dyn Future<Output = io::Result<(u8, u8)>> + Send + '_>> {
         Box::pin(async move {
             let unavailable = || io::Error::other("No verified included quota for this chat profile");
@@ -240,6 +275,25 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
             let account = auth.get_account_id().ok_or_else(unavailable)?;
             let user = auth.get_chatgpt_user_id().ok_or_else(unavailable)?;
             let config = self.config_manager.load_latest_config(None).await.map_err(|_| unavailable())?;
+            // Only the per-login slot is held across I/O. A concurrent Send joins
+            // a draft lookup without serializing other users or the global route map.
+            let ttl = manager.chat_usage_ttl();
+            let mut slot = if !ttl.is_zero() && let Some(slot) = self.usage_slot(&auth).await {
+                Some(slot.lock_owned().await)
+            } else {
+                None
+            };
+            if allow_cached
+                && let Some(Some(saved)) = slot.as_deref()
+                && saved.checked.elapsed() < ttl
+                && saved.resets_at > chrono::Utc::now().timestamp()
+                && saved.base_url == config.chatgpt_base_url
+            {
+                return saved.score.ok_or_else(unavailable);
+            }
+            if let Some(entry) = slot.as_deref_mut() {
+                *entry = None;
+            }
             let runtime = self.thread_manager.runtime_auth_for_workspace(&config, &manager)?;
             let client = BackendClient::from_auth_with_runtime(
                 &config.chatgpt_base_url,
@@ -248,25 +302,39 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
                 runtime.as_ref(),
                 &Default::default(),
             ).await.map_err(|_| unavailable())?;
-            let snapshot = tokio::time::timeout(
+            let (snapshot, eligible) = tokio::time::timeout(
                 Duration::from_secs(8),
-                client.included_chat_usage(&account, &user),
+                client.chat_usage_with_eligibility(&account, &user),
             ).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
-            if !manager.chat_workspace_accepts_plan(snapshot.plan_type)
-                || snapshot.spend_control_reached == Some(true)
-                || snapshot.individual_limit.is_some_and(|limit| limit.remaining_percent <= 0)
-            {
+            if !manager.chat_workspace_accepts_plan(snapshot.plan_type) {
                 return Err(unavailable());
             }
+            let mut eligible = eligible && snapshot.spend_control_reached != Some(true)
+                && !snapshot.individual_limit.is_some_and(|limit| limit.remaining_percent <= 0);
             let mut usage = Vec::new();
+            let mut resets_at = i64::MAX;
             for window in [snapshot.primary, snapshot.secondary].into_iter().flatten() {
-                if !(0.0..100.0).contains(&window.used_percent) {
+                if !(0.0..=100.0).contains(&window.used_percent) {
                     return Err(unavailable());
                 }
+                eligible &= window.used_percent < 100.0;
+                resets_at = resets_at.min(window.resets_at.unwrap_or_default());
                 usage.push(window.used_percent as u8);
             }
             usage.sort_unstable_by(|a, b| b.cmp(a));
-            Ok((*usage.first().ok_or_else(unavailable)?, usage.get(1).copied().unwrap_or(0)))
+            let peak = *usage.first().ok_or_else(unavailable)?;
+            let score = eligible.then_some((peak, usage.get(1).copied().unwrap_or(0)));
+            if let Some(entry) = slot.as_deref_mut()
+                && resets_at > chrono::Utc::now().timestamp()
+            {
+                *entry = Some(ChatUsage {
+                    checked: std::time::Instant::now(),
+                    resets_at,
+                    base_url: config.chatgpt_base_url.clone(),
+                    score,
+                });
+            }
+            score.ok_or_else(unavailable)
         })
     }
 
@@ -287,19 +355,13 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
             let selected = auth.get_account_id().ok_or_else(unavailable)?;
             let ttl = scoped.auth_manager.chat_verification_ttl();
             if !ttl.is_zero() {
-                let mut digest = Sha256::new();
-                digest.update(self.auth_manager.auth_change_state_receiver().borrow().owner_generation.to_le_bytes());
-                digest.update(selected.as_bytes());
-                digest.update([0]);
-                digest.update(auth.get_chatgpt_user_id().ok_or_else(unavailable)?.as_bytes());
-                digest.update([0, u8::from(auth.is_personal_access_token_auth())]);
-                digest.update(auth.get_token()?.as_bytes());
-                let key: [u8; 32] = digest.finalize().into();
+                let key = self.chat_login_key(&auth)?;
                 let mut cache = self.chat_routes.lock().await;
                 cache.entries.retain(|_, slot| slot.created.elapsed() < ttl);
                 if cache.entries.len() >= 32 && !cache.entries.contains_key(&key) { cache.entries.clear(); }
                 let slot = cache.entries.entry(key).or_insert_with(|| ChatRouteSlot {
                     created: std::time::Instant::now(), route: Arc::default(), fetches: Arc::default(),
+                    usage: Arc::default(),
                 });
                 scoped.workspace_routing = Arc::clone(&slot.route);
                 scoped.workspace_routing_fetches = Arc::clone(&slot.fetches);

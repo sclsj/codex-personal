@@ -661,6 +661,9 @@ enum AppServerSubcommand {
 
     /// List configured chat profiles, or preview a disabled setup from file logins.
     Workspaces {
+        /// Warm Auto verification and usage on the running local daemon without creating a chat.
+        #[arg(long, conflicts_with = "setup")]
+        prepare: bool,
         /// Include Personal, Business and these additional Business login directories.
         #[arg(long, num_args = 0.., value_name = "NAME")]
         setup: Option<Vec<String>>,
@@ -981,6 +984,25 @@ fn delete_action(target: &str, force: bool) -> anyhow::Result<codex_tui::Session
         false => codex_tui::DeleteConfirmation::Prompt,
     };
     Ok(codex_tui::SessionArchiveAction::Delete(confirmation))
+}
+
+async fn workspace_client(home: &std::path::Path) -> anyhow::Result<codex_app_server_client::RemoteAppServerClient> {
+    use codex_app_server_client::RemoteAppServerClient;
+    use codex_app_server_client::RemoteAppServerConnectArgs;
+    use codex_app_server_client::RemoteAppServerEndpoint;
+    let client = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
+        endpoint: RemoteAppServerEndpoint::UnixSocket {
+            socket_path: codex_app_server::app_server_control_socket_path(home)?,
+        },
+        client_name: "codex-workspace".to_string(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        required_human_approval: false,
+        experimental_api: false,
+        mcp_server_openai_form_elicitation: false,
+        opt_out_notification_methods: Vec::new(),
+        channel_capacity: 64,
+    }).await?;
+    Ok(client)
 }
 
 async fn run_debug_app_server_command(cmd: DebugAppServerCommand) -> anyhow::Result<()> {
@@ -1552,9 +1574,24 @@ async fn dispatch_cli(
                         }
                     }
                 },
-                Some(AppServerSubcommand::Workspaces { setup, auto_select, current_owner }) => {
+                Some(AppServerSubcommand::Workspaces { setup, auto_select, current_owner, prepare }) => {
                     let home = find_codex_home()?;
-                    if let Some(names) = setup {
+                    if prepare {
+                        use codex_app_server_protocol::ClientRequest;
+                        use codex_app_server_protocol::PrepareChatProfilesParams;
+                        use codex_app_server_protocol::PrepareChatProfilesResponse;
+                        use codex_app_server_protocol::RequestId;
+
+                        let client = workspace_client(&home).await?;
+                        let response: PrepareChatProfilesResponse = client.request_typed(
+                            ClientRequest::PrepareChatProfiles {
+                                request_id: RequestId::Integer(1),
+                                params: PrepareChatProfilesParams {},
+                            },
+                        ).await?;
+                        client.shutdown().await?;
+                        println!("{}", response.prepared);
+                    } else if let Some(names) = setup {
                         let overrides = root_config_overrides.parse_overrides().map_err(anyhow::Error::msg)?;
                         let config = Config::load_with_cli_overrides(overrides).await?;
                         if !config.auth_config().is_login_method_allowed(codex_protocol::config_types::ForcedLoginMethod::Chatgpt) {
@@ -1571,27 +1608,13 @@ async fn dispatch_cli(
                     }
                 }
                 Some(AppServerSubcommand::Workspace { thread_id, workspace }) => {
-                    use codex_app_server_client::RemoteAppServerClient;
-                    use codex_app_server_client::RemoteAppServerConnectArgs;
-                    use codex_app_server_client::RemoteAppServerEndpoint;
                     use codex_app_server_protocol::ClientRequest;
                     use codex_app_server_protocol::RequestId;
                     use codex_app_server_protocol::ThreadWorkspaceParams;
                     use codex_app_server_protocol::ThreadWorkspaceResponse;
 
                     let home = find_codex_home()?;
-                    let client = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
-                        endpoint: RemoteAppServerEndpoint::UnixSocket {
-                            socket_path: codex_app_server::app_server_control_socket_path(&home)?,
-                        },
-                        client_name: "codex-workspace".to_string(),
-                        client_version: env!("CARGO_PKG_VERSION").to_string(),
-                        required_human_approval: false,
-                        experimental_api: false,
-                        mcp_server_openai_form_elicitation: false,
-                        opt_out_notification_methods: Vec::new(),
-                        channel_capacity: 64,
-                    }).await?;
+                    let client = workspace_client(&home).await?;
                     let response: ThreadWorkspaceResponse = client.request_typed(
                         ClientRequest::ThreadWorkspace {
                             request_id: RequestId::Integer(1),

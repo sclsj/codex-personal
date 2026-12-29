@@ -22,27 +22,28 @@ struct ConsumeRateLimitResetCreditRequest<'a> {
 impl Client {
     /// Read only included Codex usage for a specific membership. Do not opt
     /// into Reserve, consume a credit or treat absent identity as a match.
-    pub async fn included_chat_usage(
+    /// Return verified denials separately from failed reads so an exhausted
+    /// candidate can be skipped until the earlier of cache expiry or reset.
+    pub async fn chat_usage_with_eligibility(
         &self,
         account: &str,
         user: &str,
-    ) -> Result<codex_protocol::protocol::RateLimitSnapshot> {
+    ) -> Result<(codex_protocol::protocol::RateLimitSnapshot, bool)> {
         let payload = self.get_rate_limit_status(false).await?;
         anyhow::ensure!(
             payload.account_id.as_deref() == Some(account)
                 && payload.user_id.as_deref() == Some(user),
             "Usage identity does not match the selected chat profile"
         );
-        anyhow::ensure!(
-            payload.rate_limits.rate_limit.as_ref().and_then(|v| v.as_deref())
-                .is_some_and(|limit| limit.allowed && !limit.limit_reached)
-                && payload.rate_limits.rate_limit_reached_type.as_ref().and_then(|v| v.as_ref()).is_none(),
-            "Included Codex usage unavailable"
-        );
-        Self::rate_limit_snapshots_from_payload(payload.rate_limits)
+        let limit = payload.rate_limits.rate_limit.as_ref().and_then(|v| v.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Missing included Codex quota"))?;
+        let eligible = limit.allowed && !limit.limit_reached
+            && payload.rate_limits.rate_limit_reached_type.as_ref().and_then(|v| v.as_ref()).is_none();
+        let snapshot = Self::rate_limit_snapshots_from_payload(payload.rate_limits)
             .into_iter()
             .find(|snapshot| snapshot.limit_id.as_deref() == Some("codex"))
-            .ok_or_else(|| anyhow::anyhow!("Missing Codex usage"))
+            .ok_or_else(|| anyhow::anyhow!("Missing Codex usage"))?;
+        Ok((snapshot, eligible))
     }
 
     pub async fn get_rate_limits_with_reset_credits(&self) -> Result<RateLimitsWithResetCredits> {

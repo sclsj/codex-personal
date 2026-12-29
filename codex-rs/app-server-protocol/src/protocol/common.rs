@@ -1134,6 +1134,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnInterruptResponse,
     },
+    PrepareChatProfiles => "account/chatProfiles/prepare" {
+        params: v2::PrepareChatProfilesParams,
+        serialization: global("chat-profile-preparation"),
+        response: v2::PrepareChatProfilesResponse,
+    },
     ThreadWorkspace => "thread/workspace" {
         params: v2::ThreadWorkspaceParams,
         serialization: thread_id(params.thread_id),

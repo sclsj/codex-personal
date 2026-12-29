@@ -390,6 +390,17 @@ pub struct TurnRetryUsageLimitResponse {
     pub retried: bool,
 }
 
+/// Warm the configured Auto candidates without creating a thread or saving an assignment.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub struct PrepareChatProfilesParams {}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub struct PrepareChatProfilesResponse {
+    pub prepared: bool,
+}
+
 /// Omit workspace to read the current selection. A write affects one loaded root chat.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

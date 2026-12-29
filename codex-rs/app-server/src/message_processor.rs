@@ -1791,6 +1791,9 @@ impl MessageProcessor {
                     .turn_interrupt(&request_id, params)
                     .await
             }
+            ClientRequest::PrepareChatProfiles { .. } => {
+                Box::pin(self.account_processor.prepare_chat_profiles()).await
+            }
             ClientRequest::ThreadWorkspace { params, .. } => {
                 self.turn_processor.thread_workspace(&request_id, params).await
             }

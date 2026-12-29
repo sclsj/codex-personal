@@ -4,6 +4,7 @@ if (process.isMainFrame && location.protocol === "app:" && location.host === "-"
   const invoke = (...args) => ipcRenderer.invoke("personal-codex:chat-profiles", ...args);
   contextBridge.exposeInMainWorld("personalChatAccounts", {
     status: id => invoke("status", id),
+    prepare: () => invoke("prepare", null),
     usage: () => invoke("usage"),
     meters: () => invoke("meters"),
     startAuto: id => invoke("startAuto", id),

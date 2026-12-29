@@ -244,6 +244,32 @@ comparison. A quota pause never transfers an existing conversation to another
 account automatically. Remove `auto_select` or use `[]` to disable the rule for
 future chats without restarting the daemon.
 
+### Prepare a new Auto chat while composing
+
+The Personal daemon can warm checks for the configured Auto list before Send.
+Merge `"verification_cache_seconds": 120` and `"usage_cache_seconds": 12`
+into `chat-workspaces/Native settings.json` under the Personal Codex home.
+Preserve other keys, including any `auto_failover` and `remote_control_plus`
+settings. The file is private to the current user (mode 0600). Use the updated
+CLI first. Earlier builds reject unfamiliar settings.
+
+Run `codex app-server workspaces --prepare` against a running local daemon
+to exercise the same checks as the desktop. The RPC
+`account/chatProfiles/prepare` takes an empty object. It returns a boolean
+`prepared` and never creates a conversation, saves an assignment, or sends a
+prompt. The desktop triggers it for a visible Auto draft and rate-limits
+further requests during editing. No polling is needed for an idle draft.
+
+The daemon checks the current profile list and credentials again at Send.
+Verified quota scores and denials can be reused for the configured interval,
+capped at 15 seconds, the verification lifetime and the earliest quota reset.
+They are scoped to a verified login and backend. A quota change during that
+interval can affect which account gets the next chat. Failover always checks
+current and destination quota live. Disable speculative preparation and quota
+reuse by omitting `usage_cache_seconds` or setting it to zero. A zero
+verification lifetime also disables both. Account selection and explicit
+profile checks still run if the preparation command is unavailable.
+
 ### Inspect or move one loaded chat
 
 ```sh

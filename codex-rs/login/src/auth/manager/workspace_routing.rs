@@ -59,6 +59,7 @@ pub trait WorkspaceRoutingResolver: Send + Sync {
     fn chat_usage(
         &self,
         _manager: Arc<AuthManager>,
+        _allow_cached: bool,
     ) -> Pin<Box<dyn Future<Output = io::Result<(u8, u8)>> + Send + '_>> {
         Box::pin(async { Err(io::Error::other("Chat workspace usage unavailable")) })
     }
