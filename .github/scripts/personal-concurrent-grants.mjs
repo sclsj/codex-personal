@@ -284,8 +284,16 @@ try {
   console.log('PASS Business stream, refresh and new turn survived the fault in the separate Personal store');
   if (failure) throw failure;
 } finally {
-  for (const child of children) child.kill('SIGTERM');
+  // Both independent servers must finish writing their temporary stores.
+  await Promise.all(children.map(async child => {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+    await exited;
+    clearTimeout(deadline);
+  }));
   backend.closeAllConnections();
   backend.close();
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 }
