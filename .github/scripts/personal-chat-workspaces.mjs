@@ -91,6 +91,7 @@ function savePat(folder, name, version = 1) {
   writeFileSync(join(folder, 'auth.json'), JSON.stringify({ personal_access_token: pat(name, version) }));
 }
 let patFault, membershipReads = 0, identityReads = 0;
+const relayRequests = [];
 const backend = createServer(async (req, res) => {
   try {
     const path = req.url.split('?')[0];
@@ -98,6 +99,10 @@ const backend = createServer(async (req, res) => {
     const patName = pats.get(bearer);
     const a = patName ?? accounts.find(name => bearer === token(name, generation[name]))
       ?? (bearer === token('personal', 'owner') ? 'personal' : undefined);
+    if (path.endsWith('/remote/control/server/enroll')) {
+      relayRequests.push([a, req.headers['chatgpt-account-id']]);
+      return send(res, 403, { error: 'fixture ends at enrollment' });
+    }
     if (path.endsWith('/v1/user-auth-credential/whoami')) {
       assert.equal(req.method, 'GET');
       identityReads++;
@@ -659,6 +664,26 @@ try {
   savePat(studioHome,'studio');
   usage.studio=[1,2];
   await stop();
+  // A separate Plus session can authenticate remote control without changing the model owner.
+  writeFileSync(nativeSettings, JSON.stringify({remote_control_plus:'personal'}));
+  login(join(dir,'personal'),'personal',generation.personal);
+  await boot();
+  const relayOwner = await create('business');
+  assert.equal(await cli(relayOwner),'business');
+  await call('remoteControl/enable',{}).catch(()=>{});
+  await until(()=>relayRequests.length>0,'Plus relay authorization');
+  assert.deepEqual(relayRequests.at(-1),['personal','personal']);
+  assert.equal(await cli(relayOwner),'business');
+  assert.equal(readFileSync(join(home,'auth.json'),'utf8'),managedOwner);
+  await stop();
+  const validCount=relayRequests.length;
+  login(join(dir,'personal'),'personal',generation.personal,'another-user');
+  await boot();
+  await assert.rejects(call('remoteControl/enable',{}));
+  assert.equal(relayRequests.length,validCount,'wrong owner must never reach enrollment');
+  await stop();
+  login(join(dir,'personal'),'personal',generation.personal);
+  console.log('PASS isolated Plus relay request, rejected mismatched user and unchanged Business login');
   rmSync(nativeSettings);
   console.log('PASS scoped warm checks, bearer replacement, native same-turn failover, manual pin and unchanged sibling');
 

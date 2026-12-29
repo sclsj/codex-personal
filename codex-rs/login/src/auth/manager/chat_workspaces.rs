@@ -13,6 +13,7 @@ use std::io::Write;
 struct NativeSettings {
     verification_cache_seconds: u64,
     auto_failover: bool,
+    remote_control_plus: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -714,6 +715,28 @@ impl AuthManager {
 
     async fn native_profile_settings(&self) -> io::Result<NativeSettings> {
         Ok(read_optional(&self.codex_home.join("chat-workspaces/Native settings.json")).await?.unwrap_or_default())
+    }
+
+    /// Use a separate, same-user Plus grant only for remote-control enrollment and its relay.
+    /// Never exchange or duplicate the primary login, and never accept a different user's grant.
+    pub async fn personal_remote_login(self: &Arc<Self>) -> io::Result<Option<Arc<Self>>> {
+        let Some(account) = self.native_profile_settings().await?.remote_control_plus else {
+            return Ok(None);
+        };
+        let root = self.auth_cached().ok_or_else(|| denied("Missing controller login"))?;
+        let user = root.get_chatgpt_user_id().ok_or_else(|| denied("Missing controller user"))?;
+        if self.has_external_auth() || self.has_chat_workspace() || !valid_id(&account) || !valid_id(&user)
+            || !matches!(root, CodexAuth::Chatgpt(_)) || root.get_account_id().as_ref() == Some(&account)
+        {
+            return Err(denied("Separate Personal remote login required"));
+        }
+        let pin = Pin { workspace: "personal".to_owned(), use_owner: false, account, user, owner: None };
+        // A scope with no assignment never creates a conversation, participates in Auto, or changes model selection.
+        let remote = Box::pin(self.open_chat_profile(ThreadId::new(), None, &pin)).await?;
+        if !matches!(remote.auth_cached(), Some(CodexAuth::Chatgpt(_))) {
+            return Err(denied("Personal remote control requires an independent Plus login"));
+        }
+        Ok(Some(remote))
     }
 
     pub fn chat_verification_ttl(&self) -> Duration {

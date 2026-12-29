@@ -901,17 +901,46 @@ pub async fn run_main_with_transport_options(
         ));
     }
 
+    // Opt-in Personal relay. The local server, model providers, and connector policy keep their original owner.
+    let mut relay_manager = Arc::clone(&auth_manager);
+    let mut relay_runtime = runtime_auth_slot.clone();
+    let mut relay_policy = remote_control_policy;
+    if matches!(&transport, AppServerTransport::UnixSocket { .. }) && remote_control_policy == RemoteControlPolicy::Allowed {
+        let mut changes = auth_manager.auth_change_state_receiver();
+        let generation = changes.borrow().owner_generation;
+        match Box::pin(auth_manager.personal_remote_login()).await {
+            Ok(Some(personal)) if changes.borrow().owner_generation == generation => {
+                relay_manager = personal;
+                relay_runtime = codex_core::build_runtime_auth_manager(&config, Arc::clone(&relay_manager), &installation_id)
+                    .map(|manager| Arc::new(std::sync::OnceLock::from(manager)));
+                let shutdown = remote_control_shutdown_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {},
+                        _ = changes.wait_for(|value| value.owner_generation != generation) => shutdown.cancel(),
+                    }
+                });
+                info!("using an independent Personal remote-control login");
+            }
+            Ok(None) => {}
+            _ => {
+                // Keep the local socket running. Do not silently enroll Business when Personal was requested.
+                relay_policy = RemoteControlPolicy::DisabledByRequirements;
+                warn!("Personal remote login unavailable or mismatched; remote control disabled");
+            }
+        }
+    }
     let (remote_control_accept_handle, remote_control_handle) = start_remote_control(
         RemoteControlStartConfig {
-            runtime_auth: runtime_auth_slot
+            runtime_auth: relay_runtime
                 .clone()
                 .map(|slot| (slot, config.runtime_auth_mode)),
             remote_control_url: config.chatgpt_base_url.clone(),
             installation_id: installation_id.clone(),
-            policy: remote_control_policy,
+            policy: relay_policy,
         },
         state_db.clone(),
-        auth_manager.clone(),
+        relay_manager,
         transport_event_tx.clone(),
         remote_control_shutdown_token.clone(),
         app_server_client_name_rx,
