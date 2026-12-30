@@ -111,6 +111,7 @@ enum OrderedMcpOverlay {
 
 #[derive(Clone)]
 pub struct McpManager {
+    personal_apps: Arc<std::sync::OnceLock<PersonalApps>>,
     connection_pool: codex_mcp::McpConnectionPool,
     plugins_manager: Arc<PluginsManager>,
     extensions: Arc<ExtensionRegistry<Config>>,
@@ -120,7 +121,48 @@ pub struct McpManager {
     ema_state: Arc<codex_mcp::EmaState>,
 }
 
+struct PersonalApps {
+    base: String,
+    plugins: Option<Arc<PluginsManager>>,
+}
+
 impl McpManager {
+    /// Set once by the server before accepting clients. Never change the model,
+    /// analytics, local MCP or user-configured server login.
+    pub(crate) fn set_personal_connectors(&self, login: Option<Arc<codex_login::AuthManager>>, base: String, installation_id: &str) {
+        let plugins = login.map(|auth| {
+            // Runtime registration is lazy. Use a dedicated auth slot so a model
+            // service token can never be supplied to the Apps connection.
+            let runtime = codex_runtime_agent_instance::RuntimeAuthManager::for_codex(
+                Arc::clone(&auth), &base, installation_id,
+            );
+            let slot = Arc::new(std::sync::OnceLock::from(Arc::new(runtime)));
+            Arc::new(self.plugins_manager.for_auth_context(auth, slot))
+        });
+        let _ = self.personal_apps.set(PersonalApps { base, plugins });
+    }
+
+    /// Dedicated view for Apps directory, installation status and connector cache reads.
+    pub fn for_apps(self: &Arc<Self>, config: &Config) -> std::io::Result<Arc<Self>> {
+        let Some(owner) = self.personal_apps.get() else {
+            return Ok(Arc::clone(self));
+        };
+        let plugins = owner.plugins.as_ref()
+            .filter(|p| owner.base == config.chatgpt_base_url && p.auth_manager().auth_cached().is_some())
+            .ok_or_else(|| std::io::Error::other("Personal connector login unavailable"))?;
+        Ok(Arc::new(Self {
+            plugins_manager: Arc::clone(plugins),
+            ..self.as_ref().clone()
+        }))
+    }
+
+    pub fn connector_context(&self, context: codex_mcp::McpRuntimeContext) -> codex_mcp::McpRuntimeContext {
+        let Some(owner) = self.personal_apps.get() else { return context };
+        context.with_personal_apps(owner.base.clone(), owner.plugins.as_ref().map(|plugins| {
+            (plugins.auth_manager(), plugins.runtime_auth_slot())
+        }))
+    }
+
     pub fn new(plugins_manager: Arc<PluginsManager>) -> Self {
         Self::new_with_extensions(
             plugins_manager,
@@ -136,6 +178,7 @@ impl McpManager {
         codex_apps_tools_cache: ConnectorRuntimeManager<ToolInfo>,
     ) -> Self {
         Self {
+            personal_apps: Arc::default(),
             connection_pool: codex_mcp::McpConnectionPool::default(),
             plugins_manager,
             extensions,
@@ -153,6 +196,7 @@ impl McpManager {
             ConnectorRuntimeManager::default(),
         );
         manager.connection_pool = self.connection_pool.clone();
+        manager.personal_apps = Arc::clone(&self.personal_apps);
         manager
     }
 

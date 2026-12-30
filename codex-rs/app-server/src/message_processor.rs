@@ -854,6 +854,22 @@ impl MessageProcessor {
         request_fut.instrument(request_context.span()).await;
     }
 
+    pub(super) async fn configure_personal_connectors(&self, base: String) {
+        let threads = &self.thread_processor.thread_manager;
+        let manager = threads.auth_manager();
+        // Only an explicit opt-in selects PE. Reuse the checked relay login when
+        // available. A missing or invalid login must never select a fallback mailbox.
+        let login = match Box::pin(manager.personal_connector_login(self.personal_relay.as_ref())).await {
+            Ok(None) => return,
+            Ok(Some(login)) => Some(login),
+            Err(_) => None,
+        };
+        if login.is_none() {
+            tracing::warn!("Personal connector login unavailable, disabling hosted Apps");
+        }
+        threads.configure_personal_connectors(login, base);
+    }
+
     pub(crate) fn thread_created_receiver(&self) -> broadcast::Receiver<ThreadId> {
         self.thread_processor.thread_created_receiver()
     }

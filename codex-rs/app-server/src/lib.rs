@@ -931,6 +931,7 @@ pub async fn run_main_with_transport_options(
         }
     }
     let personal_relay = relay_manager.has_chat_workspace().then(|| Arc::clone(&relay_manager));
+    let apps_base = config.chatgpt_base_url.clone();
     let (remote_control_accept_handle, remote_control_handle) = start_remote_control(
         RemoteControlStartConfig {
             runtime_auth: relay_runtime
@@ -1089,6 +1090,7 @@ pub async fn run_main_with_transport_options(
         });
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
         processor.personal_relay = personal_relay;
+        Box::pin(processor.configure_personal_connectors(apps_base)).await;
         let processor = Arc::new(processor);
         let mut thread_created_rx = processor.thread_created_receiver();
         let mut running_turn_count_rx = processor.subscribe_running_assistant_turn_count();

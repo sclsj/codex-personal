@@ -59,7 +59,8 @@ impl AppsRequestProcessor {
                 ),
             };
             let mcp_manager = thread.as_ref().map(|thread| thread.mcp_manager())
-                .unwrap_or_else(|| self.thread_manager.mcp_manager());
+                .unwrap_or_else(|| self.thread_manager.mcp_manager())
+                .for_apps(&config).map_err(|e| internal_error(e.to_string()))?;
             let auth_manager = mcp_manager.auth_manager();
             let auth = auth_manager.auth().await;
             let runtime_enabled = config

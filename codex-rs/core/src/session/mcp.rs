@@ -172,7 +172,7 @@ impl Session {
             .local_environment_cwd()
             .map(|cwd| cwd.to_path_buf())
             .unwrap_or_else(|| host_fallback_cwd.to_path_buf());
-        McpRuntimeContext::new(
+        self.services.mcp_manager.connector_context(McpRuntimeContext::new(
             self.services.turn_environments.environment_manager(),
             local_process_cwd,
         )
@@ -180,7 +180,7 @@ impl Session {
         .with_selected_environments(
             environments.all_selections().into(),
             environments.ready_environment_handles(),
-        )
+        ))
     }
 
     pub(crate) async fn runtime_mcp_servers(

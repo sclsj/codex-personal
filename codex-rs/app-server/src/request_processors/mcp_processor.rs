@@ -460,7 +460,7 @@ impl McpRequestProcessor {
                 auth.as_ref(),
                 Some(&self.auth_manager),
                 runtime_auth,
-                runtime_context,
+                mcp_manager.connector_context(runtime_context),
                 mcp_manager.codex_apps_tools_cache(),
                 mcp_manager.tool_catalog_cache(),
                 detail,
@@ -731,6 +731,7 @@ impl McpRequestProcessor {
         let runtime_context =
             McpRuntimeContext::new(Arc::clone(&environment_manager), config.cwd.to_path_buf());
         let response_request_id = request_id.clone();
+        let runtime_context = mcp_manager.connector_context(runtime_context);
 
         let task = async move {
             let result = read_mcp_resource_without_thread(

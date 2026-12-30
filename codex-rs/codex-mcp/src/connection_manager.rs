@@ -620,6 +620,29 @@ impl McpConnectionSet {
                 } => bearer_token_env_var.is_some(),
                 McpServerTransportConfig::Stdio { .. } => false,
             };
+            // Only the host's built-in Apps endpoint may use the Personal grant.
+            // Keep the transport, event stream, startup cache and reconnect identity together.
+            let personal = runtime_context.personal_apps.as_ref()
+                .filter(|_| is_host_owned_codex_apps && !uses_env_bearer_token);
+            let personal_auth;
+            let personal_runtime;
+            let personal_manager;
+            let apps_key;
+            let (auth, auth_manager, runtime_auth, codex_apps_tools_cache_key) = if let Some(owner) = personal {
+                let Some((manager, slot)) = owner.login.as_ref()
+                    .filter(|_| owner.base == config.chatgpt_base_url)
+                else { continue };
+                let Some(login) = manager.auth_cached().filter(|a| a.uses_codex_backend()) else {
+                    continue;
+                };
+                personal_auth = login;
+                personal_manager = Some(Arc::clone(manager));
+                personal_runtime = runtime_auth.as_ref().map(|(_, mode)| (Arc::clone(slot), *mode));
+                apps_key = crate::codex_apps_tools_cache_key(Some(&personal_auth));
+                (Some(&personal_auth), &personal_manager, &personal_runtime, &apps_key)
+            } else {
+                (auth, &auth_manager, &runtime_auth, &codex_apps_tools_cache_key)
+            };
             // Filtered catalogs must not read or populate an unrestricted shared cache.
             let eligible_for_apps_cache = is_host_owned_codex_apps
                 && !server.requires_read_only_mcp_tools()
@@ -669,7 +692,11 @@ impl McpConnectionSet {
             // AuthManager across refreshes. In the hosted-plugin path, this
             // is the ChatGPT /ps/mcp connection. User-configured MCP
             // registrations keep their existing configured auth path.
-            let chatgpt_auth_provider = if server_name == CODEX_APPS_MCP_SERVER_NAME {
+            let chatgpt_auth_provider = if personal.is_some() {
+                auth_manager.as_ref().zip(auth).map(|(manager, login)| {
+                    codex_model_provider::auth_provider_from_auth_manager(Arc::clone(manager), login)
+                })
+            } else if server_name == CODEX_APPS_MCP_SERVER_NAME {
                 codex_apps_auth_provider
                     .clone()
                     .or_else(|| static_chatgpt_auth_provider.clone())

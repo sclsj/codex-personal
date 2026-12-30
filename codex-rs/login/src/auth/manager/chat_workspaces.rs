@@ -15,6 +15,7 @@ struct NativeSettings {
     usage_cache_seconds: u64,
     auto_failover: bool,
     remote_control_plus: Option<String>,
+    personal_connectors: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -759,12 +760,36 @@ impl AuthManager {
         Ok(read_optional(&self.codex_home.join("chat-workspaces/Native settings.json")).await?.unwrap_or_default())
     }
 
-    /// Use a separate, same-user Plus grant only for remote-control enrollment and its relay.
+    /// This is an explicit per-home preference, independent of the selected model.
+    pub async fn personal_connector_login(
+        self: &Arc<Self>,
+        relay: Option<&Arc<Self>>,
+    ) -> io::Result<Option<Arc<Self>>> {
+        if !self.native_profile_settings().await?.personal_connectors {
+            return Ok(None);
+        }
+        let settings = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?
+            .filter(|s| s.enabled).ok_or_else(|| denied("Personal connectors require active profiles"))?;
+        settings.validate()?;
+        let account = settings.personal.ok_or_else(|| denied("Missing Personal profile"))?;
+        if let Some(login) = relay
+            && login.auth_cached().and_then(|auth| auth.get_account_id()).as_ref() == Some(&account)
+        {
+            return Ok(Some(Arc::clone(login)));
+        }
+        self.open_personal_login(account).await.map(Some)
+    }
+
+    /// Use a separate, same-user Plus grant for the relay or hosted connectors.
     /// Never exchange or duplicate the primary login, and never accept a different user's grant.
     pub async fn personal_remote_login(self: &Arc<Self>) -> io::Result<Option<Arc<Self>>> {
         let Some(account) = self.native_profile_settings().await?.remote_control_plus else {
             return Ok(None);
         };
+        self.open_personal_login(account).await.map(Some)
+    }
+
+    async fn open_personal_login(self: &Arc<Self>, account: String) -> io::Result<Arc<Self>> {
         let root = self.auth_cached().ok_or_else(|| denied("Missing controller login"))?;
         let user = root.get_chatgpt_user_id().ok_or_else(|| denied("Missing controller user"))?;
         if self.has_external_auth() || self.has_chat_workspace() || !valid_id(&account) || !valid_id(&user)
@@ -778,7 +803,7 @@ impl AuthManager {
         if !matches!(remote.auth_cached(), Some(CodexAuth::Chatgpt(_))) {
             return Err(denied("Personal remote control requires an independent Plus login"));
         }
-        Ok(Some(remote))
+        Ok(remote)
     }
 
     pub fn chat_verification_ttl(&self) -> Duration {

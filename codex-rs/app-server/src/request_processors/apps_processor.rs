@@ -70,7 +70,8 @@ impl AppsRequestProcessor {
         let mcp_manager = thread
             .as_ref()
             .map(|thread| thread.mcp_manager())
-            .unwrap_or_else(|| self.thread_manager.mcp_manager());
+            .unwrap_or_else(|| self.thread_manager.mcp_manager())
+            .for_apps(&config).map_err(|e| internal_error(e.to_string()))?;
         self.thread_manager
             .runtime_auth_for_mcp_manager(&config, &mcp_manager)
             .map_err(|error| internal_error(error.to_string()))?;
@@ -395,10 +396,12 @@ impl AppsRequestProcessor {
     ) -> Result<(Config, Arc<McpManager>), JSONRPCErrorError> {
         let Some(thread_id) = thread_id else {
             let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+            let manager = self.thread_manager.mcp_manager().for_apps(&config)
+                .map_err(|e| internal_error(e.to_string()))?;
             self.thread_manager
-                .runtime_auth_for_config(&config)
+                .runtime_auth_for_mcp_manager(&config, &manager)
                 .map_err(|error| internal_error(error.to_string()))?;
-            return Ok((config, self.thread_manager.mcp_manager()));
+            return Ok((config, manager));
         };
         let (_, thread) = self.load_thread(thread_id).await?;
         let thread_config = thread.config().await;
@@ -410,7 +413,7 @@ impl AppsRequestProcessor {
             )
             .await
             .map_err(|err| internal_error(format!("failed to reload config: {err}")))?;
-        let mcp_manager = thread.mcp_manager();
+        let mcp_manager = thread.mcp_manager().for_apps(&config).map_err(|e| internal_error(e.to_string()))?;
         self.thread_manager
             .runtime_auth_for_mcp_manager(&config, &mcp_manager)
             .map_err(|error| internal_error(error.to_string()))?;

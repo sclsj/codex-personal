@@ -1083,6 +1083,7 @@ impl McpRuntime {
 /// environment registry, captured thread selections, and the host-local cwd used by MCP processes.
 #[derive(Clone)]
 pub struct McpRuntimeContext {
+    pub(crate) personal_apps: Option<PersonalAppsContext>,
     pub(crate) connection_pool: Option<McpConnectionPool>,
     environment_manager: Arc<EnvironmentManager>,
     environment_selections: Arc<[TurnEnvironmentSelection]>,
@@ -1125,13 +1126,29 @@ pub fn apply_http_headers_helper(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone)]
+pub(crate) struct PersonalAppsContext {
+    pub(crate) base: String,
+    pub(crate) login: Option<(Arc<AuthManager>, codex_runtime_agent_instance::RuntimeAuthSlot)>,
+}
+
 impl McpRuntimeContext {
+    pub fn with_personal_apps(
+        mut self,
+        base: String,
+        login: Option<(Arc<AuthManager>, codex_runtime_agent_instance::RuntimeAuthSlot)>,
+    ) -> Self {
+        self.personal_apps = Some(PersonalAppsContext { base, login });
+        self
+    }
+
     pub fn new(environment_manager: Arc<EnvironmentManager>, local_process_cwd: PathBuf) -> Self {
         let local_http_client = Arc::new(
             RouteAwareHttpClient::new(environment_manager.http_client_factory().clone())
                 .with_tls_backend_fallback(),
         );
         Self {
+            personal_apps: None,
             connection_pool: None,
             environment_manager,
             environment_selections: Arc::default(),

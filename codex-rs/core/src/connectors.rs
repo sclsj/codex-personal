@@ -201,6 +201,7 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
     environment_manager: Arc<EnvironmentManager>,
     mcp_manager: Arc<McpManager>,
 ) -> anyhow::Result<AccessibleConnectorsStatus> {
+    let mcp_manager = mcp_manager.for_apps(config)?;
     let auth_manager = mcp_manager.auth_manager();
     let auth = auth_manager.auth().await;
     if !config

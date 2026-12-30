@@ -1077,6 +1077,10 @@ impl ThreadManager {
         self.state.plugins_manager.clone()
     }
 
+    pub fn configure_personal_connectors(&self, login: Option<Arc<AuthManager>>, base: String) {
+        self.state.mcp_manager.set_personal_connectors(login, base, &self.state.installation_id);
+    }
+
     pub fn mcp_manager(&self) -> Arc<McpManager> {
         self.state.mcp_manager.clone()
     }
