@@ -40,6 +40,8 @@ use tracing::info;
 
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+// A new chat constructs a fresh manager. Reuse its profile's verified model metadata between chats while retaining ETag revalidation and explicit refreshes.
+const CHAT_MODEL_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
 ///
@@ -407,7 +409,7 @@ impl ModelCatalogSettings {
         self.cache = valid.then(|| {
             Arc::new(FileModelsCache::new(
                 home.join(format!("models_cache.workspace-{workspace}.json")),
-                DEFAULT_MODEL_CACHE_TTL,
+                CHAT_MODEL_CACHE_TTL,
             )) as Arc<dyn ModelsCache>
         });
     }

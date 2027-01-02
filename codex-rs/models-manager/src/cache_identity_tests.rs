@@ -127,3 +127,25 @@ async fn chat_profiles_do_not_evict_each_other_or_the_desktop_catalog() {
     invalid.scope_chat_cache("../other");
     assert!(invalid.cache.is_none());
 }
+
+#[tokio::test]
+async fn only_per_chat_catalogs_bridge_short_idle_periods() {
+    let home = tempdir().unwrap();
+    let default = ModelCatalogSettings::disk(home.path().to_path_buf());
+    let mut profile = default.clone();
+    profile.scope_chat_cache("first");
+    let version = crate::client_version_to_whole();
+    for (settings, minutes, usable) in [(&default, 10, false), (&profile, 10, true), (&profile, 61, false)] {
+        let cache = settings.cache.as_ref().unwrap();
+        let entry = ModelsCacheEntry {
+            fetched_at: Utc::now() - chrono::Duration::minutes(minutes),
+            etag: None,
+            client_version: Some(version.clone()),
+            identity: Some("first-account".into()),
+            models: Vec::new(),
+        };
+        cache.store(&entry).await.unwrap();
+        assert_eq!(cache.load(&version).await.unwrap().is_some(), usable);
+        assert_eq!(cache.load("other-version").await.unwrap(), None);
+    }
+}
