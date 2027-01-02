@@ -42,6 +42,7 @@ const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 // A new chat constructs a fresh manager. Reuse its profile's verified model metadata between chats while retaining ETag revalidation and explicit refreshes.
 const CHAT_MODEL_CACHE_TTL: Duration = Duration::from_secs(3600);
+const CHAT_MODEL_ERROR_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
 ///
@@ -379,6 +380,8 @@ impl CatalogSource {
 pub struct ModelCatalogSettings {
     disk_home: Option<PathBuf>,
     cache: Option<Arc<dyn ModelsCache>>,
+    // Another read policy for the same file. Only workspace disk caches opt into recovery.
+    recovery_cache: Option<Arc<dyn ModelsCache>>,
     pub api_key_model_discovery_default: bool,
     // Before the host publishes a live change, each thread uses its configured default.
     live_discovery: Arc<std::sync::Mutex<Option<bool>>>,
@@ -406,12 +409,11 @@ impl ModelCatalogSettings {
             && workspace
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
-        self.cache = valid.then(|| {
-            Arc::new(FileModelsCache::new(
-                home.join(format!("models_cache.workspace-{workspace}.json")),
-                CHAT_MODEL_CACHE_TTL,
-            )) as Arc<dyn ModelsCache>
+        let partition = |ttl| valid.then(|| {
+            Arc::new(FileModelsCache::new(home.join(format!("models_cache.workspace-{workspace}.json")), ttl)) as Arc<dyn ModelsCache>
         });
+        self.cache = partition(CHAT_MODEL_CACHE_TTL);
+        self.recovery_cache = partition(CHAT_MODEL_ERROR_TTL);
     }
 
     pub fn with_cache(cache: Arc<dyn ModelsCache>) -> Self {
@@ -636,6 +638,7 @@ impl ModelsManager for OpenAiModelsManager {
             .cache
             .as_ref()
             .and_then(|cache| cache.for_originator(originator));
+        settings.recovery_cache = settings.recovery_cache.as_ref().and_then(|cache| cache.for_originator(originator));
         let mut manager = Self::with_settings(settings, endpoint, self.auth_manager.clone());
         if matches!(self.catalog_source, CatalogSource::ExplicitProvider(_)) {
             manager = manager.with_provider_catalog();
@@ -891,7 +894,11 @@ impl OpenAiModelsManager {
                         | CodexErrorDetails::GatewayLoginRequired(_)
                 );
 
-                if is_provider_catalog && (access_denied || credentials_rejected) {
+                let transient = match error.http_status_code_value() {
+                    Some(status) => matches!(status, 408 | 429 | 500..=599),
+                    None => matches!(error.details(), CodexErrorDetails::RequestTimeout | CodexErrorDetails::Stream(_) | CodexErrorDetails::ConnectionFailed(_) | CodexErrorDetails::ResponseStreamFailed(_)),
+                };
+                if (is_provider_catalog || self.settings.recovery_cache.is_some()) && (access_denied || credentials_rejected) {
                     {
                         let mut current = self.remote_models.write().await;
                         let CatalogState {
@@ -912,7 +919,7 @@ impl OpenAiModelsManager {
                         self.catalog_updates.send_replace(None);
                     }
                     if let Some(identity) = request_identity
-                        && let Some(cache) = self.settings.cache.as_ref()
+                        && let Some(cache) = self.settings.recovery_cache.as_ref().or(self.settings.cache.as_ref())
                     {
                         let invalidation = async {
                             if let Some(mut entry) = cache.load(&client_version).await?
@@ -930,6 +937,23 @@ impl OpenAiModelsManager {
                         if let Err(err) = invalidation.await {
                             error!("failed to invalidate models cache: {err}");
                         }
+                    }
+                } else if transient && !is_provider_catalog
+                    && let Some(identity) = request_identity.as_deref()
+                    && let Some(cache) = self.settings.recovery_cache.as_ref()
+                    && let Ok(Some(entry)) = cache.load(&client_version).await
+                    && entry.identity.as_deref() == Some(identity)
+                    && entry.client_version.as_deref() == Some(client_version.as_str())
+                    && entry.fetched_at <= Utc::now()
+                    && entry.fetched_at != DateTime::<Utc>::MIN_UTC
+                    && !entry.models.is_empty()
+                    && !self.api_key_discovery_disabled()
+                {
+                    // Never renew the file, signal a successful fetch, or overwrite a concurrent refresh or rejection. A later online request can retry.
+                    let mut current = self.remote_models.write().await;
+                    let age_seconds = (Utc::now() - entry.fetched_at).num_seconds();
+                    if self.apply_remote_models(&mut current, entry, CatalogLoadMode::Initialize) {
+                        tracing::warn!(age_seconds, "Model catalog refresh failed, using the last verified workspace metadata");
                     }
                 }
                 return Err(error);

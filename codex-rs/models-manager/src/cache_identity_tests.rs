@@ -149,3 +149,65 @@ async fn only_per_chat_catalogs_bridge_short_idle_periods() {
         assert_eq!(cache.load("other-version").await.unwrap(), None);
     }
 }
+
+#[tokio::test]
+async fn workspace_timeout_restores_tool_search_without_renewing_the_file_and_retries() {
+    let home = tempdir().unwrap();
+    let mut settings = ModelCatalogSettings::disk(home.path().to_owned());
+    settings.scope_chat_cache("first");
+    let mut model = remote_model("custom-model", "Custom", 0);
+    model.supports_search_tool = true;
+    model.context_window = Some(1_000_000);
+    let endpoint = TestModelsEndpoint::with_command_auth(vec![Err(CodexErr::RequestTimeout), Ok(Vec::new())]);
+    let entry = ModelsCacheEntry {
+        fetched_at: Utc::now() - chrono::Duration::hours(2),
+        etag: Some("previous".into()),
+        client_version: Some(endpoint.client_version()),
+        identity: endpoint.identity(),
+        models: vec![model.clone()],
+    };
+    settings.cache.as_ref().unwrap().store(&entry).await.unwrap();
+    let path = home.path().join("models_cache.workspace-first.json");
+    let before = tokio::fs::read(&path).await.unwrap();
+    let manager = OpenAiModelsManager::with_settings(settings, endpoint.clone(), None);
+    let first = manager.raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert!(first.models.contains(&model));
+    assert!(manager.refreshed_model_catalog().is_none());
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+    let next = manager.raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert_eq!(endpoint.fetch_count(), 2);
+    assert!(!next.models.contains(&model));
+}
+
+#[tokio::test]
+async fn workspace_recovery_respects_age_identity_version_and_persistent_denials() {
+    for (hours, identity, version, status) in [
+        (25, true, true, 503),
+        (2, false, true, 503),
+        (2, true, false, 503),
+        (2, true, true, 401),
+        (2, true, true, 403),
+        (2, true, true, 404),
+        (2, true, true, 503),
+    ] {
+        let home = tempdir().unwrap();
+        let mut settings = ModelCatalogSettings::disk(home.path().to_owned());
+        settings.scope_chat_cache("first");
+        let endpoint = TestModelsEndpoint::with_command_auth(vec![Err(catalog_http_error(status)), Err(CodexErr::RequestTimeout)]);
+        let model = remote_model("workspace-only", "Workspace", 0);
+        let entry = ModelsCacheEntry {
+            fetched_at: Utc::now() - chrono::Duration::hours(hours),
+            etag: None,
+            client_version: if version { Some(endpoint.client_version()) } else { Some("other".into()) },
+            identity: if identity { endpoint.identity() } else { Some("other".into()) },
+            models: vec![model.clone()],
+        };
+        settings.cache.as_ref().unwrap().store(&entry).await.unwrap();
+        for attempt in 0..2 {
+            let manager = OpenAiModelsManager::with_settings(settings.clone(), endpoint.clone(), None);
+            let catalog = manager.raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY).await;
+            let expected = hours < 24 && identity && version && (status == 503 || status == 404 && attempt == 1);
+            assert_eq!(catalog.models.contains(&model), expected);
+        }
+    }
+}
