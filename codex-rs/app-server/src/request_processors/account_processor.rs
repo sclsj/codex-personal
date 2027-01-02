@@ -178,6 +178,23 @@ impl AccountRequestProcessor {
                 }
             }
         });
+        let weak = Arc::downgrade(&processor);
+        let shutdown = processor.workspace_routing_shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(35));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticks.tick() => {}
+                }
+                let Some(owner) = weak.upgrade() else { break };
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = owner.refresh_idle_profiles() => {}
+                }
+            }
+        });
         let startup = processor.clone();
         tokio::spawn(async move {
             let _ = startup
@@ -248,6 +265,33 @@ impl AccountRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    async fn refresh_idle_profiles(self: &Arc<Self>) {
+        use codex_login::WorkspaceRoutingResolver as _;
+        let Ok(names) = self.auth_manager.idle_chat_profiles().await else { return };
+        if names.is_empty() { return; }
+        let count = names.len();
+        let mut jobs = tokio::task::JoinSet::new();
+        for name in names {
+            let owner = Arc::clone(self);
+            jobs.spawn(async move {
+                let Ok((manager, auto)) = owner.auth_manager.refresh_idle_profile(&name).await else {
+                    tracing::warn!("Idle profile verification unavailable");
+                    return;
+                };
+                let usage = async {
+                    if auto {
+                        let _ = owner.chat_usage(Arc::clone(&manager), false).await;
+                    }
+                };
+                tokio::join!(usage, Box::pin(owner.warm_chat_catalog(Arc::clone(&manager))));
+            });
+        }
+        while let Some(done) = jobs.join_next().await {
+            if done.is_err() { tracing::warn!("Idle profile preparation interrupted"); }
+        }
+        tracing::info!(target: "codex_core::session", count, "Personal background profile checks finished");
+    }
+
     async fn warm_chat_catalog(&self, manager: Arc<AuthManager>) {
         let Ok(config) = self.config_manager.load_latest_config(None).await else {
             return;
@@ -264,8 +308,13 @@ impl AccountRequestProcessor {
         let Ok(runtime) = self.thread_manager.runtime_auth_for_workspace(&config, &manager) else {
             return;
         };
+        let idle = manager.is_idle_profile_refresh();
         let models = codex_core::build_models_manager(&config, manager, runtime.map(|(auth, _)| auth));
-        models.ensure_initialized(config.http_client_factory()).await;
+        if idle {
+            models.refresh_idle_chat_catalog(config.http_client_factory()).await;
+        } else {
+            models.ensure_initialized(config.http_client_factory()).await;
+        }
     }
 
     pub(crate) async fn prepare_chat_profiles(

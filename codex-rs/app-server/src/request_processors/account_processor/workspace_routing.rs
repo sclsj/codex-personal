@@ -374,6 +374,7 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
             let auth = scoped.auth_manager.auth().await.ok_or_else(unavailable)?;
             let selected = auth.get_account_id().ok_or_else(unavailable)?;
             let ttl = scoped.auth_manager.chat_verification_ttl();
+            let mut renew = None;
             if !ttl.is_zero() {
                 let key = self.chat_login_key(&auth)?;
                 let mut cache = self.chat_routes.lock().await;
@@ -383,14 +384,29 @@ impl WorkspaceRoutingResolver for AccountRequestProcessor {
                     created: std::time::Instant::now(), route: Arc::default(), fetches: Arc::default(),
                     usage: Arc::default(),
                 });
-                scoped.workspace_routing = Arc::clone(&slot.route);
-                scoped.workspace_routing_fetches = Arc::clone(&slot.fetches);
+                if request.is_none() && scoped.auth_manager.is_idle_profile_refresh() && slot.created.elapsed() >= Duration::from_secs(60) {
+                    // Discover against private state. Foreground readers can still use the current proof until its original expiry.
+                    renew = Some((key, Arc::clone(&slot.route)));
+                } else {
+                    scoped.workspace_routing = Arc::clone(&slot.route);
+                    scoped.workspace_routing_fetches = Arc::clone(&slot.fetches);
+                }
             }
             let account = scoped.read_account(request.as_ref()).await.map_err(io::Error::other)?;
             if request.is_none() && account.workspace_routing.as_ref()
                 .is_none_or(|r| r.chatgpt_account_id != selected)
             {
                 return Err(io::Error::other("Chat workspace membership validation failed"));
+            }
+            if let Some((key, old_route)) = renew
+                && let Some(current) = scoped.auth_manager.auth_cached()
+                && self.chat_login_key(&current)? == key
+                && let Some(slot) = self.chat_routes.lock().await.entries.get_mut(&key)
+                && Arc::ptr_eq(&old_route, &slot.route)
+            {
+                slot.route = Arc::clone(&scoped.workspace_routing);
+                slot.fetches = Arc::clone(&scoped.workspace_routing_fetches);
+                slot.created = std::time::Instant::now();
             }
             Ok(account.workspace_routing)
         })

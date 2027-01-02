@@ -185,6 +185,7 @@ pub(super) struct ChatScope {
     pin: RwLock<Pin>,
     assignment: Option<PathBuf>,
     root_thread: ThreadId,
+    refreshing_profile: bool,
     verification_ttl: Duration,
     usage_ttl: Duration,
     auto_failover: bool,
@@ -599,7 +600,8 @@ impl AuthManager {
             .filter(|id| valid_id(id)).ok_or_else(|| denied("Missing managed chat owner"))?;
         // A periodic refresh must not return the about-to-expire entry. Keep the
         // short, on-demand preparation policy for existing installations.
-        let reuse = native.usage_cache_seconds <= 15;
+        // The daemon refreshes opted-in homes independently. Desktop hints only fill gaps between ticks.
+        let reuse = native.usage_cache_seconds <= 15 || !self.idle_chat_profiles().await?.is_empty();
         let (candidate, _) = self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse, false).await?;
         Ok(Some(candidate))
     }
@@ -719,12 +721,57 @@ impl AuthManager {
         assignment: Option<PathBuf>,
         pin: &Pin,
     ) -> io::Result<Arc<Self>> {
+        self.open_chat_profile_inner(thread, assignment, pin, false).await
+    }
+
+    pub async fn idle_chat_profiles(&self) -> io::Result<Vec<String>> {
+        if self.has_external_auth() || self.has_chat_workspace()
+            || read_optional::<bool>(&self.codex_home.join("chat-workspaces/Background refresh.json")).await? != Some(true)
+        {
+            return Ok(Vec::new());
+        }
+        let native = self.native_profile_settings().await?;
+        if native.verification_cache_seconds < 110 || native.usage_cache_seconds < 60 {
+            return Ok(Vec::new());
+        }
+        let Some(settings) = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?.filter(|s| s.enabled) else {
+            return Ok(Vec::new());
+        };
+        settings.validate()?;
+        Ok(settings.names().map(str::to_owned).collect())
+    }
+
+    // This path has no assignment and can never select, pin or switch a real conversation.
+    pub async fn refresh_idle_profile(self: &Arc<Self>, name: &str) -> io::Result<(Arc<Self>, bool)> {
+        let settings = read_optional::<Settings>(&self.codex_home.join("chat-workspaces.json")).await?
+            .filter(|s| s.enabled && !self.has_external_auth() && !self.has_chat_workspace())
+            .ok_or_else(|| denied("Chat profiles are unavailable"))?;
+        let owner = self.auth_cached().and_then(|auth| auth.get_chatgpt_user_id())
+            .filter(|id| valid_id(id)).ok_or_else(|| denied("Missing managed chat owner"))?;
+        let pin = settings.resolve(name, owner)?;
+        let manager = self.open_chat_profile_inner(ThreadId::new(), None, &pin, true).await?;
+        Ok((manager, settings.auto_select.iter().any(|candidate| candidate == name)))
+    }
+
+    pub fn is_idle_profile_refresh(&self) -> bool {
+        self.chat_scope.as_ref().is_some_and(|scope| scope.refreshing_profile)
+    }
+
+    async fn open_chat_profile_inner(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        assignment: Option<PathBuf>,
+        pin: &Pin,
+        refreshing_profile: bool,
+    ) -> io::Result<Arc<Self>> {
         self.check_chat_owner(pin)?;
         let native = self.native_profile_settings().await?;
         let verification_ttl = Duration::from_secs(native.verification_cache_seconds.min(300));
         let cached = self.chat_pat_cache.lock().ok().and_then(|mut cache| {
             cache.retain(|_, (at, _)| at.elapsed() < verification_ttl);
-            cache.get(&pin.workspace).map(|(_, auth)| auth.clone())
+            cache.get(&pin.workspace)
+                .filter(|(at, _)| !refreshing_profile || at.elapsed() < Duration::from_secs(60))
+                .map(|(_, auth)| auth.clone())
         });
         // Always read the file. The PAT loader reuses metadata only for the exact same bearer.
         let auth = Box::pin(pin.load(self, &self.auth_route_config, cached.as_ref())).await?;
@@ -752,6 +799,7 @@ impl AuthManager {
             pin: RwLock::new(pin.clone()),
             assignment,
             root_thread: thread,
+            refreshing_profile,
             verification_ttl,
             usage_ttl: verification_ttl.min(Duration::from_secs(native.usage_cache_seconds.min(60))),
             auto_failover: native.auto_failover,

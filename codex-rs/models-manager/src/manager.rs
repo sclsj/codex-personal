@@ -173,6 +173,11 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()>;
 
+    /// The idle worker calls this on a fresh manager. Revalidate before the hard expiry without aging or rewriting a failed snapshot.
+    fn refresh_idle_chat_catalog(&self, http_client_factory: HttpClientFactory) -> ModelsManagerFuture<'_, ()> {
+        self.ensure_initialized(http_client_factory)
+    }
+
     /// Observe successful provider refreshes and invalidations, never cache-only reads.
     fn model_catalog_updates(&self) -> Option<watch::Receiver<Option<Arc<RefreshedModelCatalog>>>> {
         None
@@ -583,6 +588,26 @@ impl StaticModelsManager {
 }
 
 impl ModelsManager for OpenAiModelsManager {
+    fn refresh_idle_chat_catalog(&self, http_client_factory: HttpClientFactory) -> ModelsManagerFuture<'_, ()> {
+        Box::pin(async move {
+            let settings = self.cache_settings();
+            let Some(cache) = &settings.cache else { return };
+            if settings.chat_partition.is_none() { return; }
+            let version = self.endpoint_client.client_version();
+            if let Ok(Some(entry)) = cache.load(&version).await
+                && entry.identity.is_some() && entry.identity == self.endpoint_client.identity()
+                && entry.client_version.as_ref() == Some(&version)
+                && entry.fetched_at > Utc::now() - chrono::Duration::minutes(75)
+                && entry.fetched_at <= Utc::now()
+            {
+                return;
+            }
+            if let Err(error) = self.load_catalog(CatalogLoadMode::Refresh(RefreshStrategy::Online), &http_client_factory).await {
+                tracing::warn!(status = ?error.http_status_code_value(), "Idle chat catalog refresh failed");
+            }
+        })
+    }
+
     fn ensure_initialized(
         &self,
         http_client_factory: HttpClientFactory,

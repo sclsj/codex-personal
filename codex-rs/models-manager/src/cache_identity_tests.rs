@@ -266,3 +266,36 @@ async fn settings_lookup_after_account_change_reads_destination_without_network(
     assert!(resolved.supports_search_tool);
     assert_eq!(endpoint.fetch_count(), 0);
 }
+
+#[tokio::test]
+async fn idle_profile_check_refreshes_before_expiry_without_renewing_failures() {
+    let home = tempdir().unwrap();
+    let mut settings = ModelCatalogSettings::disk(home.path().to_owned());
+    settings.scope_chat_cache("first");
+    let model = remote_model("workspace-only", "Workspace", 0);
+    let endpoint = TestModelsEndpoint::with_command_auth(vec![Err(CodexErr::RequestTimeout), Ok(vec![model.clone()])]);
+    let mut entry = ModelsCacheEntry {
+        fetched_at: Utc::now() - chrono::Duration::minutes(72),
+        etag: None,
+        client_version: Some(endpoint.client_version()),
+        identity: endpoint.identity(),
+        models: vec![model.clone()],
+    };
+    let cache = settings.cache.as_ref().unwrap();
+    let manager = OpenAiModelsManager::with_settings(settings.clone(), endpoint.clone(), None);
+    cache.store(&entry).await.unwrap();
+    manager.refresh_idle_chat_catalog(DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert_eq!(endpoint.fetch_count(), 0);
+    entry.fetched_at = Utc::now() - chrono::Duration::minutes(76);
+    cache.store(&entry).await.unwrap();
+    manager.refresh_idle_chat_catalog(DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert_eq!(endpoint.fetch_count(), 1);
+    assert_eq!(cache.load(&endpoint.client_version()).await.unwrap(), Some(entry));
+    manager.refresh_idle_chat_catalog(DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert_eq!(endpoint.fetch_count(), 2);
+    let renewed = cache.load(&endpoint.client_version()).await.unwrap().unwrap();
+    assert!(renewed.fetched_at > Utc::now() - chrono::Duration::minutes(1));
+    assert!(renewed.models.contains(&model));
+    manager.refresh_idle_chat_catalog(DEFAULT_HTTP_CLIENT_FACTORY).await;
+    assert_eq!(endpoint.fetch_count(), 2);
+}
