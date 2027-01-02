@@ -379,6 +379,8 @@ impl CatalogSource {
 #[derive(Clone, Debug, Default)]
 pub struct ModelCatalogSettings {
     disk_home: Option<PathBuf>,
+    chat_partition: Option<(PathBuf, String)>,
+    partition_originator: Option<ModelCatalogOriginator>,
     cache: Option<Arc<dyn ModelsCache>>,
     // Another read policy for the same file. Only workspace disk caches opt into recovery.
     recovery_cache: Option<Arc<dyn ModelsCache>>,
@@ -398,13 +400,14 @@ impl ModelCatalogSettings {
         }
     }
 
-    // Select the file once, before for_originator derives any child partition.
+    // Keep the base directory so a live account move can select its own file.
     // Provider and auth identity, version and freshness checks still apply on load.
     // Leave host-supplied and disabled cache policies alone.
     fn scope_chat_cache(&mut self, workspace: &str) {
         let Some(home) = self.disk_home.take() else {
             return;
         };
+        self.chat_partition = Some((home.clone(), workspace.to_owned()));
         let valid = (1..=64).contains(&workspace.len())
             && workspace
                 .bytes()
@@ -414,6 +417,28 @@ impl ModelCatalogSettings {
         });
         self.cache = partition(CHAT_MODEL_CACHE_TTL);
         self.recovery_cache = partition(CHAT_MODEL_ERROR_TTL);
+    }
+
+    fn partition_by_originator(&mut self, originator: ModelCatalogOriginator) {
+        self.partition_originator = Some(originator);
+        self.cache = self.cache.as_ref().and_then(|cache| cache.for_originator(originator));
+        self.recovery_cache = self.recovery_cache.as_ref().and_then(|cache| cache.for_originator(originator));
+    }
+
+    fn for_workspace(&self, workspace: Option<&str>) -> Cow<'_, Self> {
+        let Some((home, original)) = &self.chat_partition else {
+            return Cow::Borrowed(self);
+        };
+        if Some(original.as_str()) == workspace {
+            return Cow::Borrowed(self);
+        }
+        let mut next = self.clone();
+        next.disk_home = Some(home.clone());
+        next.scope_chat_cache(workspace.unwrap_or_default());
+        if let Some(originator) = self.partition_originator {
+            next.partition_by_originator(originator);
+        }
+        Cow::Owned(next)
     }
 
     pub fn with_cache(cache: Arc<dyn ModelsCache>) -> Self {
@@ -634,11 +659,7 @@ impl ModelsManager for OpenAiModelsManager {
         let endpoint = self.endpoint_client.for_originator(originator)?;
         // A backend that cannot partition must not overwrite the default catalog.
         let mut settings = self.settings.clone();
-        settings.cache = settings
-            .cache
-            .as_ref()
-            .and_then(|cache| cache.for_originator(originator));
-        settings.recovery_cache = settings.recovery_cache.as_ref().and_then(|cache| cache.for_originator(originator));
+        settings.partition_by_originator(originator);
         let mut manager = Self::with_settings(settings, endpoint, self.auth_manager.clone());
         if matches!(self.catalog_source, CatalogSource::ExplicitProvider(_)) {
             manager = manager.with_provider_catalog();
@@ -673,9 +694,10 @@ impl ModelsManager for OpenAiModelsManager {
                 )
                 .await
             };
-            // Include auth resolution and cache access in the best-effort deadline.
+            // Allow the endpoint's five-second deadline to deliver its timeout to workspace recovery before cancelling the whole operation.
+            let deadline = if self.settings.chat_partition.is_some() { 6 } else { 5 };
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(/*secs*/ 5), refresh).await,
+                tokio::time::timeout(Duration::from_secs(deadline), refresh).await,
                 Ok(Ok(()))
             ) {
                 tracing::warn!("model catalog refresh after auth change failed or timed out");
@@ -711,6 +733,13 @@ impl ModelsManager for OpenAiModelsManager {
         config: &'a ModelsManagerConfig,
     ) -> ModelsManagerFuture<'a, CatalogModel> {
         Box::pin(async move {
+            // Live settings and in-flight sampling can inspect a moved chat before the next turn refresh. Only use the destination's fresh, verified disk snapshot here.
+            if self.settings.chat_partition.is_some()
+                && !self.api_key_discovery_disabled()
+                && !self.catalog_is_initialized(&*self.remote_models.read().await)
+            {
+                self.try_load_cache(CatalogLoadMode::Initialize).await;
+            }
             let remote = {
                 let entry = self.remote_models.read().await;
                 let selected = self.models_for_entry(&entry.entry);
@@ -752,6 +781,16 @@ impl ModelsManager for OpenAiModelsManager {
 }
 
 impl OpenAiModelsManager {
+    fn cache_settings(&self) -> Cow<'_, ModelCatalogSettings> {
+        if self.settings.chat_partition.is_some()
+            && let Some(auth) = &self.auth_manager
+            && auth.has_chat_workspace()
+        {
+            return self.settings.for_workspace(auth.chat_workspace().as_deref());
+        }
+        Cow::Borrowed(&self.settings)
+    }
+
     fn catalog_is_initialized(&self, catalog: &CatalogState) -> bool {
         catalog.initialized
             && catalog.entry.identity.is_some()
@@ -782,7 +821,7 @@ impl OpenAiModelsManager {
             && Some(&identity) == self.endpoint_client.identity().as_ref()
             && current_etag.as_deref() == Some(etag.as_str())
         {
-            if let Some(cache) = self.settings.cache.as_ref()
+            if let Some(cache) = self.cache_settings().cache.as_ref()
                 && let Err(err) = cache
                     .refresh_ttl(&self.endpoint_client.client_version(), &identity, &etag)
                     .await
@@ -870,6 +909,8 @@ impl OpenAiModelsManager {
         mode: CatalogLoadMode,
     ) -> CoreResult<()> {
         let client_version = self.endpoint_client.client_version();
+        // Pin the destination across the network await. Discard a response if the request raced another workspace move.
+        let settings = self.cache_settings();
         let request_identity = self.endpoint_client.identity();
         let ModelsEndpointResponse {
             models,
@@ -880,6 +921,7 @@ impl OpenAiModelsManager {
             .list_models(&client_version, http_client_factory.clone())
             .await
         {
+            _ if settings.chat_partition.is_some() && settings.chat_partition != self.cache_settings().chat_partition => return Ok(()),
             Ok(response) => response,
             Err(error) => {
                 // A failed fetch is not an authoritative empty catalog. Keep the last
@@ -898,7 +940,7 @@ impl OpenAiModelsManager {
                     Some(status) => matches!(status, 408 | 429 | 500..=599),
                     None => matches!(error.details(), CodexErrorDetails::RequestTimeout | CodexErrorDetails::Stream(_) | CodexErrorDetails::ConnectionFailed(_) | CodexErrorDetails::ResponseStreamFailed(_)),
                 };
-                if (is_provider_catalog || self.settings.recovery_cache.is_some()) && (access_denied || credentials_rejected) {
+                if (is_provider_catalog || settings.recovery_cache.is_some()) && (access_denied || credentials_rejected) {
                     {
                         let mut current = self.remote_models.write().await;
                         let CatalogState {
@@ -919,7 +961,7 @@ impl OpenAiModelsManager {
                         self.catalog_updates.send_replace(None);
                     }
                     if let Some(identity) = request_identity
-                        && let Some(cache) = self.settings.recovery_cache.as_ref().or(self.settings.cache.as_ref())
+                        && let Some(cache) = settings.recovery_cache.as_ref().or(settings.cache.as_ref())
                     {
                         let invalidation = async {
                             if let Some(mut entry) = cache.load(&client_version).await?
@@ -940,7 +982,7 @@ impl OpenAiModelsManager {
                     }
                 } else if transient && !is_provider_catalog
                     && let Some(identity) = request_identity.as_deref()
-                    && let Some(cache) = self.settings.recovery_cache.as_ref()
+                    && let Some(cache) = settings.recovery_cache.as_ref()
                     && let Ok(Some(entry)) = cache.load(&client_version).await
                     && entry.identity.as_deref() == Some(identity)
                     && entry.client_version.as_deref() == Some(client_version.as_str())
@@ -976,7 +1018,7 @@ impl OpenAiModelsManager {
             identity: Some(identity),
             models,
         };
-        if let Some(cache) = self.settings.cache.as_ref()
+        if let Some(cache) = settings.cache.as_ref()
             && let Err(err) = cache.store(&entry).await
         {
             error!("failed to write models cache: {err}");
@@ -1062,7 +1104,8 @@ impl OpenAiModelsManager {
 
     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
     async fn try_load_cache(&self, mode: CatalogLoadMode) -> bool {
-        let Some(cache) = self.settings.cache.as_ref() else {
+        let settings = self.cache_settings();
+        let Some(cache) = settings.cache.as_ref() else {
             return false;
         };
         let _timer =

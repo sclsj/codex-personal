@@ -211,3 +211,57 @@ async fn workspace_recovery_respects_age_identity_version_and_persistent_denials
         }
     }
 }
+
+#[tokio::test]
+async fn live_workspace_changes_partition_both_read_policies_and_keep_originator() {
+    let home = tempdir().unwrap();
+    let mut settings = ModelCatalogSettings::disk(home.path().to_owned());
+    settings.scope_chat_cache("first");
+    settings.partition_by_originator(ModelCatalogOriginator::Chat);
+    let version = crate::client_version_to_whole();
+    for workspace in ["first", "second"] {
+        let dest = settings.for_workspace(Some(workspace));
+        let entry = ModelsCacheEntry {
+            fetched_at: Utc::now(),
+            etag: None,
+            client_version: Some(version.clone()),
+            identity: Some(workspace.to_owned()),
+            models: vec![remote_model(workspace, workspace, 0)],
+        };
+        dest.cache.as_ref().unwrap().store(&entry).await.unwrap();
+        assert!(!home.path().join(format!("models_cache.workspace-{workspace}.json")).exists());
+    }
+    for workspace in ["second", "first"] {
+        let dest = settings.for_workspace(Some(workspace));
+        for cache in [dest.cache.as_ref().unwrap(), dest.recovery_cache.as_ref().unwrap()] {
+            let entry = cache.load(&version).await.unwrap().unwrap();
+            assert_eq!(entry.identity.as_deref(), Some(workspace));
+        }
+    }
+    assert!(settings.for_workspace(None).cache.is_none());
+    assert!(settings.for_workspace(Some("../bad")).recovery_cache.is_none());
+}
+
+#[tokio::test]
+async fn settings_lookup_after_account_change_reads_destination_without_network() {
+    let home = tempdir().unwrap();
+    let mut settings = ModelCatalogSettings::disk(home.path().to_owned());
+    settings.scope_chat_cache("second");
+    let endpoint = TestModelsEndpoint::new(Vec::new());
+    let mut model = remote_model("destination-model", "Destination", 0);
+    model.supports_search_tool = true;
+    let entry = ModelsCacheEntry {
+        fetched_at: Utc::now(),
+        etag: None,
+        client_version: Some(endpoint.client_version()),
+        identity: endpoint.identity(),
+        models: vec![model.clone()],
+    };
+    settings.cache.as_ref().unwrap().store(&entry).await.unwrap();
+    let manager = OpenAiModelsManager::with_settings(settings, endpoint.clone(), None);
+    manager.remote_models.write().await.entry.identity = Some("prior-account".into());
+    let resolved = manager.get_model_info(&model.slug, &ModelsManagerConfig::default()).await;
+    assert_eq!(resolved.origin, ModelOrigin::Provider);
+    assert!(resolved.supports_search_tool);
+    assert_eq!(endpoint.fetch_count(), 0);
+}

@@ -704,6 +704,20 @@ impl Session {
         environments: Vec<TurnEnvironmentSelection>,
     ) -> ThreadConfigSnapshot {
         let mut snapshot = configuration.thread_config_snapshot(environments);
+        // Listing loaded chats should only resolve a model when the service tier depends on its advertised capabilities.
+        let Some(tier) = snapshot.service_tier.as_deref() else {
+            return snapshot;
+        };
+        if tier == ServiceTier::Flex.request_value() {
+            return snapshot;
+        }
+        if !configuration.original_config_do_not_use.features.service_tier_enabled(tier) {
+            snapshot.service_tier = None;
+            return snapshot;
+        }
+        if tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE {
+            return snapshot;
+        }
         let model_info = Box::pin(configuration.step_settings.resolve_model_info(
             self.services.models_manager.as_ref(),
             &configuration.model_info_overrides,
