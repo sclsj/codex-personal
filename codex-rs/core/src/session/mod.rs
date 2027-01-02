@@ -2437,8 +2437,11 @@ impl Session {
         state.set_session_startup_prewarm(startup_prewarm);
     }
 
-    pub(crate) async fn take_session_startup_prewarm(&self) -> Option<SessionStartupPrewarmHandle> {
+    pub(crate) async fn take_session_startup_prewarm(&self, connection_only: bool) -> Option<SessionStartupPrewarmHandle> {
         let mut state = self.state.lock().await;
+        if state.startup_prewarm.as_ref()?.connection_only != connection_only {
+            return None;
+        }
         state.take_session_startup_prewarm()
     }
 

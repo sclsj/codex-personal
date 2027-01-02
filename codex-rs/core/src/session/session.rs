@@ -2188,8 +2188,16 @@ impl Session {
                 &inherited_environments,
                 &session_configuration.environments,
             );
-            sess.schedule_startup_prewarm(super::startup_prewarm::PrewarmInput::Base)
-                .await;
+            let warmup = if matches!(&initial_history, InitialHistory::New)
+                && sess.services.auth_manager.has_chat_workspace()
+                && !matches!(&session_configuration.session_source, SessionSource::SubAgent(_))
+                && !crate::guardian::is_basic_session_source(&session_configuration.session_source)
+            {
+                super::startup_prewarm::PrewarmInput::Connection
+            } else {
+                super::startup_prewarm::PrewarmInput::Base
+            };
+            sess.schedule_startup_prewarm(warmup).await;
             let session_start_source = match &initial_history {
                 InitialHistory::Forked(_) if forked_from_id.is_some() => {
                     codex_hooks::SessionStartSource::Fork

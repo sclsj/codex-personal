@@ -222,6 +222,13 @@ pub(crate) async fn run_turn(
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
+    let preparing = std::time::Instant::now();
+    // Own the pending task here so cancellation and early returns abort it. Never replace a history warmup or another turn's client.
+    let draft_connection = if prewarmed_client_session.is_none() && sess.services.auth_manager.has_chat_workspace() {
+        sess.take_session_startup_prewarm(/*connection_only*/ true).await
+    } else {
+        None
+    };
     let model_info = turn_context.capture_current_model_info();
     if !model_info.input_modalities.contains(&InputModality::Audio)
         && input.iter().any(turn_input_has_uploaded_audio_file)
@@ -305,6 +312,7 @@ pub(crate) async fn run_turn(
         return Ok(None);
     }
 
+    let compact_done = preparing.elapsed();
     let user_input = turn_user_input(&input);
     let allow_plugin_mentions =
         !crate::guardian::is_basic_session_source(&turn_context.session_source);
@@ -338,6 +346,7 @@ pub(crate) async fn run_turn(
     required_servers.sort_unstable();
     required_servers.dedup();
 
+    let requirements_done = preparing.elapsed();
     // run_turn owns the step used to seed context and make the first sampling request.
     let first_step_context = match sess
         .capture_step_context_with_required_mcp_servers(
@@ -362,6 +371,7 @@ pub(crate) async fn run_turn(
         }
         Err(err) => return Err(err),
     };
+    let snapshot_done = preparing.elapsed();
     // Record initial context while preparing diff display roots.
     let (record_context, display_roots) = tokio::join!(
         preserve_initial_input_during(
@@ -395,6 +405,7 @@ pub(crate) async fn run_turn(
         },
     );
     let mut world_state = record_context??;
+    let context_done = preparing.elapsed();
 
     let Some((injection_items, explicitly_enabled_connectors)) = build_skills_and_plugins(
         &sess,
@@ -408,6 +419,7 @@ pub(crate) async fn run_turn(
         return Ok(None);
     };
 
+    let skills_done = preparing.elapsed();
     if run_pending_session_start_hooks(&sess, &turn_context).await {
         return Ok(None);
     }
@@ -464,6 +476,27 @@ pub(crate) async fn run_turn(
     .await?
     {
         return Ok(None);
+    }
+
+    if let Some(connection) = draft_connection {
+        let hooks_done = preparing.elapsed();
+        let ready = match connection.resolve(&sess.services.session_telemetry, &cancellation_token).await {
+            super::startup_prewarm::SessionStartupPrewarmResolution::Ready(client) => {
+                client_session = *client;
+                true
+            }
+            super::startup_prewarm::SessionStartupPrewarmResolution::Cancelled => return Err(CodexErr::TurnAborted),
+            super::startup_prewarm::SessionStartupPrewarmResolution::Unavailable { .. } => false,
+        };
+        tracing::info!(target: "codex_core::session", thread_id = %sess.thread_id, ready,
+            compact_ms = compact_done.as_millis() as u64,
+            requirements_ms = (requirements_done - compact_done).as_millis() as u64,
+            snapshot_ms = (snapshot_done - requirements_done).as_millis() as u64,
+            context_ms = (context_done - snapshot_done).as_millis() as u64,
+            skills_ms = (skills_done - context_done).as_millis() as u64,
+            hooks_ms = (hooks_done - skills_done).as_millis() as u64,
+            wait_ms = (preparing.elapsed() - hooks_done).as_millis() as u64,
+            "Personal first prompt preparation");
     }
 
     // Guardian can replace its submitted prompt with response items during finalization.

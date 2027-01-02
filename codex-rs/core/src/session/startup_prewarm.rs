@@ -33,6 +33,7 @@ use codex_protocol::protocol::SessionSource;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PrewarmInput {
+    Connection,
     Base,
     History,
 }
@@ -40,6 +41,7 @@ pub(crate) enum PrewarmInput {
 impl PrewarmInput {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Connection => "connection",
             Self::Base => "base",
             Self::History => "history",
         }
@@ -50,6 +52,7 @@ pub(crate) struct SessionStartupPrewarmHandle {
     task: AbortOnDropHandle<CodexResult<ModelClientSession>>,
     started_at: Instant,
     timeout: Duration,
+    pub(super) connection_only: bool,
 }
 
 pub(crate) enum SessionStartupPrewarmResolution {
@@ -71,6 +74,7 @@ impl SessionStartupPrewarmHandle {
             task: AbortOnDropHandle::new(task),
             started_at,
             timeout,
+            connection_only: false,
         }
     }
 
@@ -80,7 +84,7 @@ impl SessionStartupPrewarmHandle {
     }
 
     #[instrument(name = "startup_prewarm.resolve", level = "trace", skip_all)]
-    async fn resolve(
+    pub(super) async fn resolve(
         self,
         session_telemetry: &SessionTelemetry,
         cancellation_token: &CancellationToken,
@@ -90,6 +94,7 @@ impl SessionStartupPrewarmHandle {
             mut task,
             started_at,
             timeout,
+            ..
         } = self;
         let age_at_first_turn = started_at.elapsed();
         let remaining = timeout.saturating_sub(age_at_first_turn);
@@ -278,11 +283,9 @@ impl Session {
                 prewarm.input = input.as_str(),
             )),
         );
-        state.set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
-            startup_prewarm,
-            started_at,
-            websocket_connect_timeout,
-        ));
+        let mut handle = SessionStartupPrewarmHandle::new(startup_prewarm, started_at, websocket_connect_timeout);
+        handle.connection_only = matches!(input, PrewarmInput::Connection);
+        state.set_session_startup_prewarm(handle);
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -290,7 +293,8 @@ impl Session {
         &self,
         cancellation_token: &CancellationToken,
     ) -> SessionStartupPrewarmResolution {
-        let Some(startup_prewarm) = self.take_session_startup_prewarm().await else {
+        // A new Personal chat has no history to compact. Let the first step assemble real tools while its connection is in flight.
+        let Some(startup_prewarm) = self.take_session_startup_prewarm(/*connection_only*/ false).await else {
             return SessionStartupPrewarmResolution::Unavailable {
                 status: "not_scheduled",
                 prewarm_duration: None,
@@ -328,7 +332,7 @@ async fn schedule_startup_prewarm_inner(
     if websocket_ready {
         return Ok(client_session);
     }
-    let base_instructions = session.get_prompt_base_instructions().await.text;
+
     let startup_turn_context = session
         .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
         .await;
@@ -373,6 +377,13 @@ async fn schedule_startup_prewarm_inner(
         window_number,
         context_window_id,
     );
+    // The draft is still editable. Open only the authenticated socket. No draft text, prompt, or speculative model request is sent.
+    if matches!(input, PrewarmInput::Connection) {
+        client_session.preconnect_websocket(&preconnect_model_info, preconnect_service_tier, &startup_turn_context.session_telemetry, &handshake_metadata).await?;
+        info!(target: "codex_core::session", thread_id = %session.thread_id, connect_ms = prewarm_started_at.elapsed().as_millis() as u64, "Personal draft connection ready");
+        return Ok(client_session);
+    }
+    let base_instructions = session.get_prompt_base_instructions().await.text;
     // Start the handshake with the expected route while capturing tools for generate=false.
     let parallel_started = Instant::now();
     let ((step_context, tools_ms), connect_ms) = tokio::try_join!(
@@ -421,7 +432,7 @@ async fn schedule_startup_prewarm_inner(
     }
     let build_prompt_started_at = Instant::now();
     let prompt_input = match input {
-        PrewarmInput::Base => Vec::new(),
+        PrewarmInput::Base | PrewarmInput::Connection => Vec::new(),
         PrewarmInput::History => {
             // Use the same history projection and tool metadata as a sampling request.
             // The real turn still checks this prefix before reusing the prepared response.

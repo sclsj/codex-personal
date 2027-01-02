@@ -407,7 +407,14 @@ impl MessageProcessor {
                 config.as_ref(),
                 auth_manager.clone(),
                 installation_id,
-                Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
+                Arc::new({
+                    let settings = ModelCatalogSettings::disk(config.codex_home.to_path_buf());
+                    if config.codex_home.join("chat-workspaces.json").is_file() {
+                        settings.for_chat_picker()
+                    } else {
+                        settings
+                    }
+                }),
             );
             let manager = ThreadManager::new(
                 config.as_ref(),

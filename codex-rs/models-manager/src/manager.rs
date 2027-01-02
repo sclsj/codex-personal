@@ -41,7 +41,7 @@ use tracing::info;
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 // A new chat constructs a fresh manager. Reuse its profile's verified model metadata between chats while retaining ETag revalidation and explicit refreshes.
-const CHAT_MODEL_CACHE_TTL: Duration = Duration::from_secs(3600);
+const CHAT_MODEL_CACHE_TTL: Duration = Duration::from_secs(90 * 60);
 const CHAT_MODEL_ERROR_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
@@ -398,6 +398,14 @@ impl ModelCatalogSettings {
                 DEFAULT_MODEL_CACHE_TTL,
             )))
         }
+    }
+
+    // The Personal picker has a periodic online refresh. Let it bridge missed refreshes without blocking a chat on a second fetch.
+    pub fn for_chat_picker(mut self) -> Self {
+        if let Some(home) = &self.disk_home {
+            self.cache = Some(Arc::new(FileModelsCache::new(home.join(MODEL_CACHE_FILE), CHAT_MODEL_CACHE_TTL)));
+        }
+        self
     }
 
     // Keep the base directory so a live account move can select its own file.

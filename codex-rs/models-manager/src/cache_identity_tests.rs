@@ -129,13 +129,14 @@ async fn chat_profiles_do_not_evict_each_other_or_the_desktop_catalog() {
 }
 
 #[tokio::test]
-async fn only_per_chat_catalogs_bridge_short_idle_periods() {
+async fn personal_picker_and_profiles_bridge_short_idle_periods() {
     let home = tempdir().unwrap();
     let default = ModelCatalogSettings::disk(home.path().to_path_buf());
     let mut profile = default.clone();
     profile.scope_chat_cache("first");
     let version = crate::client_version_to_whole();
-    for (settings, minutes, usable) in [(&default, 10, false), (&profile, 10, true), (&profile, 61, false)] {
+    let picker = default.clone().for_chat_picker();
+    for (settings, minutes, usable) in [(&default, 10, false), (&profile, 10, true), (&profile, 72, true), (&profile, 91, false), (&picker, 6, true), (&picker, 91, false)] {
         let cache = settings.cache.as_ref().unwrap();
         let entry = ModelsCacheEntry {
             fetched_at: Utc::now() - chrono::Duration::minutes(minutes),
