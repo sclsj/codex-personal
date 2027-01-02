@@ -600,7 +600,7 @@ impl AuthManager {
         // A periodic refresh must not return the about-to-expire entry. Keep the
         // short, on-demand preparation policy for existing installations.
         let reuse = native.usage_cache_seconds <= 15;
-        let (candidate, _) = self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse).await?;
+        let (candidate, _) = self.least_used_chat_workspace(ThreadId::new(), None, &settings, &owner, reuse, false).await?;
         Ok(Some(candidate))
     }
 
@@ -640,7 +640,7 @@ impl AuthManager {
             .filter(|u| valid_id(u)).ok_or_else(|| denied("Missing managed chat owner"))?;
         let assignment = (!ephemeral).then_some(path);
         let (manager, pin) = if fresh && saved.is_none() && !settings.auto_select.is_empty() {
-            self.least_used_chat_workspace(thread, assignment.clone(), &settings, &owner, true).await?
+            self.least_used_chat_workspace(thread, assignment.clone(), &settings, &owner, true, true).await?
         } else {
             let pin = settings.resolve(workspace, owner)?;
             if requested.is_none() && saved.as_ref().is_some_and(|old| old != &pin) {
@@ -667,9 +667,12 @@ impl AuthManager {
         settings: &Settings,
         owner: &str,
         allow_cached_usage: bool,
+        foreground_start: bool,
     ) -> io::Result<(Arc<Self>, Pin)> {
         let resolver = self.workspace_routing_resolver.get().and_then(Weak::upgrade)
             .ok_or_else(|| denied("Automatic selection requires app-server workspace discovery"))?;
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + Duration::from_secs(12);
         let mut checks = tokio::task::JoinSet::new();
         for (index, name) in settings.auto_select.iter().enumerate() {
             let pin = settings.resolve(name, owner.to_owned())?;
@@ -683,11 +686,28 @@ impl AuthManager {
             });
         }
         let mut eligible = Vec::new();
-        while let Some(result) = checks.join_next().await {
-            if let Ok(Some(candidate)) = result {
+        // Give other verified accounts a short chance to beat the first score. Background preparation and quota failover still compare the complete set.
+        while !checks.is_empty() {
+            let next = if foreground_start {
+                let Ok(next) = tokio::time::timeout_at(deadline, checks.join_next()).await else {
+                    break;
+                };
+                next
+            } else {
+                checks.join_next().await
+            };
+            if let Some(Ok(Some(candidate))) = next {
+                if eligible.is_empty() {
+                    deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(350));
+                }
                 eligible.push(candidate);
             }
         }
+        if foreground_start && (started.elapsed() >= Duration::from_secs(1) || !checks.is_empty()) {
+            tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, verified = eligible.len(), pending = checks.len(), "Auto selection finished");
+        }
+        // Dropping the set cancels unfinished checks. Only the selected, verified manager can persist an assignment.
+        drop(checks);
         let (_, manager, pin) = eligible.into_iter().min_by_key(|candidate| candidate.0)
             .ok_or_else(|| denied("No auto-select profile has verified available quota. Choose a workspace explicitly or retry later."))?;
         Ok((manager, pin))
@@ -857,7 +877,7 @@ impl AuthManager {
             .ok_or_else(|| denied("Auto needs a routing resolver"))?;
         if !resolver.chat_exhausted(Arc::clone(self)).await? { return Ok(false); }
         settings.auto_select.retain(|n| *n != previous.workspace);
-        let (target, next) = root.least_used_chat_workspace(thread, None, &settings, previous.owner(), false).await?;
+        let (target, next) = root.least_used_chat_workspace(thread, None, &settings, previous.owner(), false, false).await?;
         // Do not hold the writer permit over slow discovery. Recheck both the pin and policy before committing.
         let lock = mode_path.with_extension("busy");
         std::fs::create_dir(&lock)?;

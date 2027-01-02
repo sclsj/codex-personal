@@ -61,6 +61,7 @@ saveSetup(true);
 const history = new Map();
 const usageReads = [];
 let delayUsage = 0;
+let slowProfile;
 let holdUsage;
 const usage = {
   personal: [1, 94], business: [49, 9], studio: [0, 2, 'wrong-user'],
@@ -123,7 +124,7 @@ const backend = createServer(async (req, res) => {
       assert.equal(req.headers['chatgpt-account-id'], accountId(a));
       assert.equal(req.headers['x-openai-codex-luna-reserve'], undefined);
       usageReads.push(a);
-      if (delayUsage) await sleep(delayUsage);
+      if (delayUsage && (!slowProfile || a === slowProfile)) await sleep(delayUsage);
       if (holdUsage) await holdUsage;
       const [primary, secondary, fault] = usage[a];
       if (fault === 'unavailable') return send(res, 503, {});
@@ -753,6 +754,25 @@ try {
   usage.studio=[1,2];
   await stop();
   console.log('PASS periodic preparation observes a new denial and reuses the refreshed quota on send');
+  // A stalled profile must not hold up a verified foreground choice or replace the winner when it eventually responds.
+  await boot();
+  usageReads.length = 0;
+  slowProfile = 'studio';
+  delayUsage = 5000;
+  try {
+    const before = Date.now();
+    const quick = await create();
+    assert(Date.now() - before < 4000, 'start waited for the slow profile');
+    assert.deepEqual(usageReads.slice().sort(), ['business', 'studio']);
+    assert.equal((await select(quick)).workspace, 'business');
+    await sleep(5100);
+    assert.equal((await select(quick)).workspace, 'business');
+  } finally {
+    slowProfile = undefined;
+    delayUsage = 0;
+    await stop();
+  }
+  console.log('PASS foreground Auto skips a stalled candidate and preserves its verified winner');
   // A separate Plus session can authenticate remote control without changing the model owner.
   writeFileSync(nativeSettings, JSON.stringify({remote_control_plus:'personal'}));
   login(join(dir,'personal'),'personal',generation.personal);

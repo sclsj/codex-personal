@@ -3993,7 +3993,12 @@ impl ThreadRequestProcessor {
         let redact_resume_payloads =
             should_redact_thread_resume_payloads(app_server_client_name.as_deref());
 
+        let resume_clock = std::time::Instant::now();
         let _thread_list_state_permit = self.acquire_thread_list_state_permit().await?;
+        let permit_ms = resume_clock.elapsed().as_millis() as u64;
+        if permit_ms >= 1000 {
+            tracing::warn!(permit_ms, "Slow resume waiting for thread list permit");
+        }
         let stored_thread_from_running_probe = match target {
             ThreadResumeTarget::Client(request_id) => match self
                 .resume_running_thread(
@@ -4374,6 +4379,7 @@ impl ThreadRequestProcessor {
             }
         }
         let response_history = thread_history.clone();
+        let spawn_clock = std::time::Instant::now();
 
         match self
             .thread_manager
@@ -4396,6 +4402,11 @@ impl ThreadRequestProcessor {
                 session_configured,
                 ..
             }) => {
+                let spawn_ms = spawn_clock.elapsed().as_millis() as u64;
+                let response_clock = std::time::Instant::now();
+                if spawn_ms >= 1000 {
+                    tracing::warn!(%thread_id, spawn_ms, permit_ms, "Slow resume starting session");
+                }
                 let ThreadResumeTarget::Client(request_id) = target else {
                     // Observe lifecycle events without attaching a client subscription.
                     self.thread_watch_manager
@@ -4601,6 +4612,9 @@ impl ThreadRequestProcessor {
                 self.outgoing
                     .send_response_with_thread_originator(request_id, response, thread_originator)
                     .await;
+                if resume_clock.elapsed().as_secs() >= 1 {
+                    tracing::warn!(%thread_id, permit_ms, spawn_ms, response_ms = response_clock.elapsed().as_millis() as u64, pass_ms = resume_clock.elapsed().as_millis() as u64, "Slow resume response sent");
+                }
                 // `excludeTurns` is explicitly the cheap resume path, so avoid
                 // rebuilding history only to attribute a replayed usage update.
                 if let Some(token_usage_turn_id) = token_usage_turn_id {
