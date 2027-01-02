@@ -29,6 +29,7 @@ use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::protocol::SessionSource;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PrewarmInput {
@@ -373,7 +374,8 @@ async fn schedule_startup_prewarm_inner(
         context_window_id,
     );
     // Start the handshake with the expected route while capturing tools for generate=false.
-    let (step_context, ()) = tokio::try_join!(
+    let parallel_started = Instant::now();
+    let ((step_context, tools_ms), connect_ms) = tokio::try_join!(
         async {
             let built_tools_started_at = Instant::now();
             let step_context = session
@@ -387,15 +389,36 @@ async fn schedule_startup_prewarm_inner(
                 built_tools_started_at.elapsed(),
                 /*status*/ None,
             );
-            Ok(step_context)
+            Ok((
+                step_context,
+                built_tools_started_at.elapsed().as_millis() as u64,
+            ))
         },
-        client_session.preconnect_websocket(
-            &preconnect_model_info,
-            preconnect_service_tier,
-            &startup_turn_context.session_telemetry,
-            &handshake_metadata,
-        ),
+        client_session
+            .preconnect_websocket(
+                &preconnect_model_info,
+                preconnect_service_tier,
+                &startup_turn_context.session_telemetry,
+                &handshake_metadata,
+            )
+            .map(|result| result.map(|()| parallel_started.elapsed().as_millis() as u64)),
     )?;
+    let personal_base = matches!(input, PrewarmInput::Base)
+        && session.services.auth_manager.has_chat_workspace()
+        && !matches!(
+            startup_turn_context.session_source,
+            SessionSource::SubAgent(_)
+        );
+    // Hand the connected socket to an admitted turn instead of putting a generate=false request ahead of it. Never abandon a request already sent on this socket.
+    if personal_base
+        && session
+            .active_turn
+            .try_lock()
+            .is_ok_and(|turn| turn.is_some())
+    {
+        info!(target: "codex_core::session", thread_id = %session.thread_id, tools_ms, connect_ms, "Personal startup handed connection to waiting turn");
+        return Ok(client_session);
+    }
     let build_prompt_started_at = Instant::now();
     let prompt_input = match input {
         PrewarmInput::Base => Vec::new(),
@@ -457,5 +480,8 @@ async fn schedule_startup_prewarm_inner(
         websocket_warmup_started_at.elapsed(),
         /*status*/ None,
     );
+    if personal_base {
+        info!(target: "codex_core::session", thread_id = %session.thread_id, tools_ms, connect_ms, warmup_ms = websocket_warmup_started_at.elapsed().as_millis() as u64, "Personal startup completed idle warmup");
+    }
     Ok(client_session)
 }
